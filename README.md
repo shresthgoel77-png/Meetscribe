@@ -1,8 +1,7 @@
-<p align="center">
-  <img src="assets/icons/Newicon.png" alt="MeetScribe logo" width="320" />
-</p>
-
-# MeetScribe
+<h1>
+  <img src="assets/icons/Newicon.png" alt="MeetScribe logo" width="96" align="absmiddle" />
+  MeetScribe
+</h1>
 
 **AI-powered meeting recording, transcription, and structured notes for the desktop.**
 
@@ -11,6 +10,7 @@ MeetScribe is an open-source Electron and React app for recording system audio a
 ## Contents
 
 - [Capabilities](#capabilities)
+- [Meeting Recall](#meeting-recall)
 - [Platform support](#platform-support)
 - [Architecture](#architecture)
 - [System audio and microphone capture](#system-audio-and-microphone-capture)
@@ -33,12 +33,24 @@ MeetScribe is an open-source Electron and React app for recording system audio a
 | Transcription | Google Cloud Speech-to-Text, Sarvam AI, AssemblyAI, and Groq Whisper, with timestamped segments and speaker labels where supported. |
 | Meeting notes | Google Gemini, Groq, or Anthropic Claude; structured JSON or Markdown output; editable system prompts; an optional fallback provider and model. |
 | Meeting library | Local session history, search, filters, transcript review, and editable notes. |
+| Meeting Recall | Ask text or voice questions about saved meetings, with cited source passages, follow-up questions, and optional spoken answers. |
 | Existing material | Import audio or video for processing, or paste a transcript to generate notes without recording. |
 | Desktop assistance | Windows meeting detection, a floating recording overlay, and tray controls. |
 | Integrations | Optional Notion publishing, upcoming Google Calendar meetings, and a Chromium browser extension for Google Meet and Zoom. |
 | Sharing | Copy notes as Markdown or export a PDF, optionally including the transcript. |
 
 Transcription and notes run after recording/import; meters show capture feedback. Cloud processing requires provider credentials.
+
+## Meeting Recall
+
+Ask questions such as “What did we decide about the launch?” or “Which actions came from the latest meetings?” Recall searches completed saved meetings, including imported media and pasted transcripts, and answers from selected notes and transcript passages. Source cards show meeting titles, dates, and supporting excerpts; open a source to review the saved meeting. Partial answers and conflicting evidence are identified; unsupported claims are withheld.
+
+1. Open **Settings > Meeting Recall** and select an answering provider/model. Recall defaults to Groq `openai/gpt-oss-120b` and uses credentials from the existing provider settings. Its model selection is separate from meeting note generation. Test the connection and save.
+2. Open Recall with **Command+Shift+Space** on macOS or **Ctrl+Shift+Space** on Windows, or use the recording overlay's **Open Meeting Recall** button. Customize or disable the shortcut in Settings.
+3. In **Text** mode, type a question and press Enter. Ask follow-ups as needed; each turn retrieves fresh evidence. Conversation history stays in memory and clears when the Recall window is destroyed.
+4. For **Voice**, add a Gnani API key in Recall settings. Prisma v3.0 recognizes questions with Hindi/Indian English hints; Timbre provides spoken answers. Test speech, choose a compatible voice/language, and save. Press **Start** explicitly, then stop to submit; capture ends automatically after 25 seconds. Mute skips spoken replies.
+
+Recall reads saved meetings without modifying them. Questions and selected evidence go to the answering LLM; voice audio and synthesized text go to Gnani. System loopback can capture spoken replies even through headphones: mute or stop Recall playback while recording. Meeting recording continues independently.
 
 ## Platform support
 
@@ -433,6 +445,8 @@ Recordings and sessions stay local. Cloud transcription receives audio; note pro
 | Credentials in `.env` have no effect | Enter them in Settings and save. The current runtime does not load provider configuration from `.env`. |
 | A provider or model fails | Test the selected provider, check model access and quota, and inspect Logs. For Google, verify the API mode and credentials; BatchRecognize requires an explicit service account file path. |
 | Notes work with an unexpected provider | Review the configured note-generation fallback. It can be attempted when the primary fails or its response cannot be parsed. |
+| Recall is unavailable or has no answer | Test the answering provider/model in **Settings > Meeting Recall** and save. Ensure relevant meetings have completed processing. Answers depend on retrieved evidence; ask a more specific question or open the saved meeting. |
+| Recall shortcut does not work | Check the saved shortcut status in Recall settings. A conflict keeps the previous binding; choose another shortcut or open Recall from the recording overlay. |
 | Notion cannot access the destination | Confirm the integration has access to the target page or database, then retest its token and destination in Settings. |
 | The extension cannot connect | Start the desktop app, reload the extension, and check for conflicts in the default bridge port range `39842`–`39852`. |
 | Electron opens without the expected development interface | Confirm Vite is ready on port `5173`. Stop conflicting Vite instances and restart the development command. A browser preview alone has no desktop bridge. |
