@@ -257,6 +257,61 @@ describe('isolated Recall answer service', () => {
   });
 });
 
+describe('recognized mixed-language date and language intent', () => {
+  it('clarifies the observed spoken numeric date instead of searching other days', async () => {
+    const s = setup();
+    const r = await s.ask('2026 11:11 की meeting का क्या agenda था?');
+    expect(r).toMatchObject({ status: 'insufficient_evidence', coverage: { reason: 'ambiguous_date', dateFilter: null }, sources: [] });
+    expect(s.calls).toHaveLength(0);
+    expect(s.db.listSessions).not.toHaveBeenCalled();
+  });
+  it.each([false, true])('preserves the exact query and local day with prior turn: %s', async prior => {
+    const question = '11 November 2026 की meeting का agenda क्या था?';
+    const summary = 'Atlas agenda is hiring.';
+    const s = setup({ rows: [
+      row('requested-day', summary, { started_at: '2026-11-10T18:30:00Z' }),
+      row('previous-day', 'Atlas agenda is renewal.'),
+      row('next-day', 'Atlas agenda is expansion.', { started_at: '2026-11-11T18:30:00Z' }),
+    ], expand: () => JSON.stringify({ terms: ['agenda'] }),
+    answer: p => JSON.stringify(draftFor(p.evidence, p.question === question ? 'Atlas का agenda hiring था।' : p.evidence[0].text)) });
+    if (prior) expect((await s.ask('Atlas agenda on 2026-11-09?')).status).toBe('answered');
+    const r = await s.ask(question, { locale: 'en-IN' });
+    expect(r.status).toBe('answered');
+    expect(r.coverage.dateFilter).toEqual({ timeZone: 'Asia/Calcutta', ranges: [{ from: '2026-11-11', toExclusive: '2026-11-12' }] });
+    expect(r.sources.map(e => e.sessionId)).toEqual(['requested-day']);
+    expect(r.claims[0].citations[0].quote).toBe(summary);
+    const calls = s.calls.filter(c => c.payload.question === question && c.payload.evidence);
+    expect(calls).toHaveLength(3);
+    for (const call of calls) {
+      expect(call.payload).toMatchObject({ question, locale: 'en-IN', answerLanguage: 'hi' });
+      expect(call.systemPrompt).toContain('answerLanguage');
+      expect(call.payload.evidence.every(e => e.sessionId === 'requested-day')).toBe(true);
+    }
+    expect(calls[0].payload.conversationContext).toHaveLength(prior ? 1 : 0);
+    expect(s.db.updateSession).not.toHaveBeenCalled();
+  });
+  it('keeps a named date followed by a genuine time unambiguous', async () => {
+    const s = setup();
+    const r = await s.ask('11 November 2026 11:11 की meeting का agenda क्या था?');
+    expect(r.coverage.dateFilter).toEqual({ timeZone: 'Asia/Calcutta', ranges: [{ from: '2026-11-11', toExclusive: '2026-11-12' }] });
+    expect(r.coverage.reason).not.toBe('ambiguous_date');
+  });
+  it('still withholds a language-rejected Hindi claim without retrying semantic verification', async () => {
+    const s = setup({ answer: p => JSON.stringify(draftFor(p.evidence, 'Atlas का budget 50000 है।')),
+      verify: () => JSON.stringify({ ...approved, languageMatched: false }) });
+    const r = await s.ask('Atlas का budget क्या था?', { locale: 'en-IN' });
+    expect(r).toMatchObject({ status: 'error', error: { code: 'UNSUPPORTED_ANSWER' }, sources: [], claims: [] });
+    const audits = s.calls.filter(c => c.payload.draft && !c.payload.verificationMode);
+    expect(audits).toHaveLength(1);
+    expect(audits[0].payload.answerLanguage).toBe('hi');
+  });
+  it('keeps the existing English answering contract without an added language override', async () => {
+    const s = setup();
+    expect((await s.ask()).status).toBe('answered');
+    expect(s.calls.every(c => !Object.hasOwn(c.payload, 'answerLanguage') && !c.systemPrompt.includes('answerLanguage'))).toBe(true);
+  });
+});
+
 describe('question-only expansion and local calendar dates', () => {
   it('expands Hinglish without meeting content; keeps original names/amounts and language instructions', async () => {
     const question = 'Priya ka 50000 kharcha kya tha?';

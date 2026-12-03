@@ -228,6 +228,22 @@ describe('owned events, cancellation and voice sequencing', () => {
     expect(s.events(undefined, E.audio)[0]).toMatchObject({ mimeType: 'audio/wav', sampleRate: 24000 });
     expect(s.events(undefined, E.audio)[0].audio).toBeInstanceOf(Uint8Array);
   });
+  it.each([undefined, 'en-IN', 'hi-IN'])('passes the exact mixed-language question identically from Text and Voice (%s)', async locale => {
+    const question = '11 November 2026 की meeting का agenda क्या था?';
+    const s = setup({ speech: { transcribe: vi.fn(async () => ({ text: question })) } });
+    const typed = text({ question, ...(locale ? { locale } : {}) });
+    await s.call(C.text, s.recall, typed); await flush();
+    expect(s.speech.transcribe).not.toHaveBeenCalled();
+    expect(s.speech.synthesize).not.toHaveBeenCalled();
+    const spoken = clip({ muted: true, ...(locale ? { locale } : {}) });
+    await s.call(C.audio, s.recall, spoken); await flush();
+    expect(s.fakeService.ask.mock.calls.map(([p]) => ({ question: p.question, locale: p.locale }))).toEqual([
+      { question, locale }, { question, locale },
+    ]);
+    expect(s.fakeService.ask.mock.calls.map(([p]) => p.requestId)).toEqual([typed.requestId, spoken.requestId]);
+    expect(s.events(undefined, E.stage)).toContainEqual(expect.objectContaining({ requestId: spoken.requestId, question }));
+    expect(s.speech.synthesize).not.toHaveBeenCalled();
+  });
   it('text never starts speech, and muted voice never synthesizes', async () => {
     const s = setup(); await s.call(C.text, s.recall, text()); await flush(); expect(s.speech.transcribe).not.toHaveBeenCalled(); expect(s.speech.synthesize).not.toHaveBeenCalled();
     await s.call(C.audio, s.recall, clip({ muted: true })); await flush(); expect(s.speech.synthesize).not.toHaveBeenCalled();

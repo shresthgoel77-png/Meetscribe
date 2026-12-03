@@ -36,6 +36,39 @@ function setup(options = {}) {
 }
 afterEach(() => clients.splice(0).forEach(client => client.dispose()));
 describe('explicit Recall-owned Voice lifecycle', () => {
+  it.each(['', 'A newer editable draft'])('carries a Voice clarification into Text without replacing a newer draft (%s)', async newer => {
+    const question = '2026 11:11 की meeting का क्या agenda था?';
+    const s = setup(); const id = await s.submit();
+    s.events.Stage({ requestId: id, stage: 'retrieving', status: 'running', question });
+    s.events.Answer({ ...answer(id), status: 'insufficient_evidence', text: 'Clarify the date.', claims: [], sources: [],
+      coverage: { reason: 'ambiguous_date' }, uncertainty: ['ambiguous_date'] });
+    s.complete(id);
+    if (newer) s.client.setDraft(newer);
+    s.client.setMode('text');
+    expect(s.client.getState()).toMatchObject({ mode: 'text', draft: newer || question, busy: false });
+    expect(s.api.submitText).not.toHaveBeenCalled();
+    s.events.Stage({ requestId: id, stage: 'retrieving', status: 'running', question: 'stale question' });
+    expect(s.client.getState().draft).toBe(newer || question);
+  });
+  it('keeps the exact recognized question editable after rejection and rejects stale Voice events', async () => {
+    const question = '11 November 2026 की meeting का agenda क्या था?';
+    const s = setup(); const old = await s.submit();
+    s.events.Stage({ requestId: old, stage: 'retrieving', status: 'running', question });
+    s.events.Error({ requestId: old, stage: 'answering', error: { code: 'UNSUPPORTED_ANSWER' } });
+    s.client.setMode('text');
+    expect(s.client.getState()).toMatchObject({ mode: 'text', draft: question, question, answer: null, error: { code: 'UNSUPPORTED_ANSWER' } });
+    expect(s.api.submitText).not.toHaveBeenCalled();
+    const edited = question.replace('agenda', 'topics'); s.client.setDraft(edited);
+    s.events.Stage({ requestId: old, stage: 'retrieving', status: 'running', question: 'stale question' });
+    s.events.Answer(answer(old)); s.audio(old);
+    expect(s.client.getState()).toMatchObject({ draft: edited, answer: null });
+    expect(s.createPlayer).not.toHaveBeenCalled();
+    expect(s.client.submit()).toBe(true); await flush();
+    const next = s.api.submitText.mock.calls[0][0];
+    expect(next.question).toBe(edited); expect(next.requestId).not.toBe(old);
+    s.events.Error({ requestId: old, stage: 'answering', error: { code: 'UNSUPPORTED_ANSWER' } });
+    expect(s.client.getState()).toMatchObject({ busy: true, question: edited, questionOrigin: 'text', error: null });
+  });
   it('keeps a post-answer synthesis error stage-specific and ignores stale errors', async () => {
     const s = setup(); const id = await s.submit(); s.text(id);
     s.events.Error({ requestId: 'old', stage: 'speaking', error: { code: 'UNAVAILABLE' } }); expect(s.client.getState().error).toBeNull();

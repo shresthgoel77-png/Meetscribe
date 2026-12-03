@@ -1,6 +1,6 @@
 # Meeting Recall progress
 
-Current: bounded evidence-unit references replace model-generated citations. Main reconstructs exact support, rejects/prunes invalid claims individually, and independently verifies the final released answer. The 2026-11-12 section records all repeat acceptance outcomes and remaining source-viewer/agenda limits. Prior speech fixes are preserved; no Stage 11 work.
+Current: narrow shared Recall correction for ambiguous spoken numeric dates and question-derived language intent. The 2026-11-14 section records exact Text/Voice comparisons, all observed rejections, real Gnani playback and remaining live agenda/citation limits. Strict verification and the existing Text/audio paths are preserved.
 
 ## Stage 1: project audit — complete, 2026-11-10 (Asia/Calcutta)
 
@@ -612,3 +612,80 @@ All three benchmark answers rendered three genuine source passages from one meet
 **Overall live acceptance remains PENDING, native exit 1:** benchmark validation passed 3/3, but agenda remained model-declared insufficient in 3/3; these withheld turns are not counted as successes or proof that the entire saved record lacks an agenda. No retrieval changes or extra provider retries were used to force an answer. Full product-viewer rendering/source-open completion remains NOT TESTED; only source revalidation and requested navigation are proven. No packaged installer, physical speech/audio or recording acceptance was claimed.
 
 Changed exactly eleven existing paths: electron/services/recall.js, electron/services/recall-ipc.js, renderer/lib/recallClient.js, renderer/components/MeetingRecall.jsx, tests/recall-service.test.js, tests/recall-ipc.test.js, tests/recall-client.test.js, scripts/recall-text-live-check.js, scripts/recall-text-smoke.js, scripts/recall-voice-smoke.js, and this document. No new dependencies/files or lockfile changes. All 241 starting repository files outside that allowlist match their starting SHA-256, including retrieval, speech adapter, recording/main/window/preload, Settings, database/schema, provider defaults, ordinary search, integrations and package/lockfiles. All 47 prior unpublished paths remain; staging is empty and HEAD/origin are unchanged. Owned TEMP profiles and sanitized logs are removed only after absolute-path and ownership checks. No commits or publication.
+
+
+## Voice date/language correction — 2026-11-14 (Asia/Calcutta)
+
+### Checkout, authority and preservation
+
+Started in the actual Meetlify/meetmind-main checkout on main at 022d3ce55d322489b2c27352c73cf9f4fa0eca31. The initial working tree and index were clean; the historical Recall changes documented above are present in this revision and were preserved. No applicable AGENTS.md was found in the checkout (including hidden source directories, excluding dependencies/build/Git internals) or its ancestors. No MeetScribe/Electron or Vite process was initially running. No product meeting capture was stopped or restarted.
+
+A 252-file starting SHA-256 manifest was recorded before edits. The only five changed repository paths are electron/services/recall.js, tests/recall-service.test.js, tests/recall-ipc.test.js, tests/recall-voice-client.test.js and this document. All 247 starting files outside that allowlist match their original hashes, including the renderer client/component, retrieval, Gnani adapter, recording/main/IPC/preload, Settings, notes/search/integrations, database/schema and package/lockfiles. HEAD/branch and the empty index remain unchanged; no reset, commit or publication.
+
+Saved records/config were read as bytes into an in-memory sql.js database and supplied through a read-only adapter; the saved database module was never initialized, migrated or written. Completed comparison batches and the final physical check asserted DB/config byte equality; an additional final hash comparison also passed. Owned Electron profiles were separate marked TEMP directories. No credentials, provider bodies, meeting excerpts, generated claims or audio were logged or written into this note.
+
+At finish, every owned diagnostic main had exited. Ten owned TEMP profiles were removed only after resolving their paths beneath TEMP and checking ownership markers; sanitized trace/code scratch files remain outside the repository for review. No product process or saved profile was removed.
+
+### Proven causes and narrow change
+
+- Text and Voice already call the SAME service.ask with the same question/locale contract. Exact recognized input is preserved, including names, dates, numbers and punctuation. Both use default locale en-IN and timezone Asia/Calcutta. Fresh comparisons used zero history turns; paired follow-up comparisons used one identical empty-scope primer dated 1900-01-01. Explicit 11 November overrides that previous date. There was no demonstrated mode-specific argument, cancellation, event-ordering or stale-owner defect.
+- Exact-input request 1d6be79e-f1a3-464e-80d1-1833e91e6fd9 reproduced UNSUPPORTED_ANSWER. Deterministic citation/number checks and all claim-audit flags passed; the FINAL audit rejected languageMatched only (supported/conflictsHandled/coverageHonest true). This is separate from an evidence-reference or STT transport failure.
+- Physical request 043e293c-281b-4d0b-8d91-4153f1ea92ec established a correctly rejected language error: the Hindi question produced three English-only candidate claims, the claim auditor accepted them, then final languageMatched was false. The generator/auditors received the English-region locale but no explicit shared language intent. The service now supplies its existing question-derived hi/hinglish classification as optional answerLanguage metadata and a common instruction to generation and BOTH audits. English requests retain the old prompts/payload shape and context allowance. Main's question is never translated or replaced. All four verification booleans, exact trusted support, negation/number checks, source revalidation and rejection behavior remain enforced; semantic rejection is never retried.
+- The visible physical transcript was NOT byte-for-byte the supplied sentence: its date appeared as the ambiguous numeric form “2026 11:11”. It had dateFilter null and selected evidence outside the intended local day. The existing malformed-date guard missed that bare year/clock-like form. The shared date planner now returns ambiguous_date BEFORE expansion/retrieval instead of guessing or searching all days. A valid named date followed by a genuine time remains accepted. Existing clarification wording requests an explicit date/range.
+- No client/UI or audio change was necessary. A new preservation test passed before any client edit: the existing client already retains recognized date-clarification questions for the editable Text composer, preserves newer drafts, and never auto-submits a mode change. Additional tests reject stale recognition/answer/audio events after switching to Text. An initial proposed client adjustment was therefore NOT implemented.
+
+### Saved-date eligibility and sanitized request results
+
+The current library contains six saved records, with four completed sessions on 2026-11-11 in Asia/Calcutta. Exact-input queries consistently resolved the structural range [2026-11-11, 2026-11-12), extracted 135 passages from that date pool, and supplied seven or eight ranked passages to generation. Existence of eligible records is NOT proof that the selected passages establish an agenda.
+
+Metadata-only session aliases (no titles/excerpts):
+
+- M1: 94b03c2e-6f6f-4b4f-a4cc-3a321618e00a (eligible requested-day session)
+- M2: 8dafee50-dbca-4d55-8da6-969e4d09e0da (eligible requested-day session)
+- M3: 6008093e-626b-4db6-a4f5-1189ce626d40 (eligible requested-day session)
+- M4: 6209af97-323e-4507-aa8b-6bd1931d7389 (eligible requested-day session)
+- X1: bf6f97e2-9ad5-4d51-b62d-338f3d2489f7 (outside the requested local day)
+
+The context column below lists actual generation-input session IDs through these aliases. The old unscoped selection diagnostic selected:0 is a recency-only placeholder, NOT zero selected evidence. Every result below released zero factual claims/sources. No live citation success is inferred from an empty revalidation list.
+
+| Phase / input mode / state | Request ID | Context passages | Context sessions | Result / precise failed flag | Released claims / sources |
+| --- | --- | --- | --- | --- | --- |
+| Before: Text/fresh | 917e5894-ba20-4e61-a3b3-4d0812f22f0e | 8 | M4, M1 | insufficient_support | 0 / 0 |
+| Before: Voice/fresh | 3a5f0ede-fcec-4ef0-a259-9315e94e1c47 | 7 | M4 | insufficient_support | 0 / 0 |
+| Before: Text/one prior | 6f8cd8bb-b664-4af9-ab08-3435741f8f63 | 8 | M4, M1 | insufficient_support | 0 / 0 |
+| Before: Voice/one prior | 1d6be79e-f1a3-464e-80d1-1833e91e6fd9 | 7 | M4 | UNSUPPORTED_ANSWER: languageMatched | 0 / 0 |
+| Physical before: manual | 3120b27d-49be-4524-86af-c9ae0770990f | 0 | none | insufficiency; reason not retained | 0 / 0 |
+| Physical before: manual | 043e293c-281b-4d0b-8d91-4153f1ea92ec | 4 | M3, X1 | UNSUPPORTED_ANSWER: languageMatched | 0 / 0 |
+| Intermediate: Text/fresh | b9ea0344-7666-4cd2-b338-2bf828c3f84a | 8 | M4, M1 | insufficient_support | 0 / 0 |
+| Final: Text/fresh | 260fa7ea-ad03-4ff2-b1b2-6d0562367c2d | 8 | M4, M1 | insufficient_support | 0 / 0 |
+| Final: Voice/fresh | ab26d9b7-a80b-49f1-a9ae-eb6332ddc295 | 8 | M4, M1 | insufficient_support | 0 / 0 |
+| Final: Text/one prior | 4874680d-8a0f-4e3a-81da-00b65d2ee0ed | 7 | M4 | UNSUPPORTED_ANSWER: supported | 0 / 0 |
+| Final: Voice/one prior | 7f6f9fe1-1b78-4aca-95f6-4f94ce478b1d | 8 | M4, M1 | insufficient_support | 0 / 0 |
+| Physical final: manual | 8e5b352d-bdce-42a2-8cfd-bb253dc12e9e | 8 | M4, M1 | insufficient_support | 0 / 0 |
+
+The fixed baseline batch contained four exact target turns; the final batch contained four exact target turns. Controlled Voice comparisons used the actual restricted preload/IPC and shared service, with ONLY the transcript fixed to the exact input. Baseline Voice used a Chromium fake microphone; the final comparison used a validated synthetic WAV at the Voice IPC boundary and muted synthesis. These are NOT physical Gnani STT checks. Real Groq generation and verification were used throughout. Four auxiliary identical-context primer turns returned empty-scope insufficiency; their request IDs were not retained by the temporary harness. No prior answer was treated as evidence.
+
+An intermediate post-change Text turn is included above. Its following fake-capture harness step timed out BEFORE any service/provider call. The final comparison removed that unrelated fake-device step and explicitly tested the Voice IPC boundary instead; no production audio changes were made. Other startup-only diagnostic failures included the inherited ELECTRON_RUN_AS_NODE flag, waiting for a Text composer when the SAVED startup mode was Voice, a cleanup-order error, and temporary shell/JavaScript quoting errors. They are not counted as inference attempts or passes. A hidden physical-test launch was not visible to the user and made no query; it was replaced by a visible owned launch. Failed/idle owned diagnostic mains alone were closed; the product was not running.
+
+Automatic approval review initially rejected live saved-passage egress for lack of destination-specific consent. No call ran from that rejection. The user then explicitly approved bounded selected meeting passages to Groq api.groq.com/openai/v1/chat/completions and captured question audio/accepted response text to Gnani api.vachana.ai/stt/v3 and /api/v1/tts/inference. No full-record cloud audit was performed. One final-batch generation received HTTP 429; the existing single bounded Retry-After transport retry recovered. No semantic rejection was retried or bypassed.
+
+### Actual final physical and native checks
+
+The final physical run used the freshly loaded corrected service (SHA-256 386a2e3fad5029e2236e503903caade03d517562e72cbc3030a4df72c570247d), current built Recall HTML (SHA-256 8e064dc6c7ad5a59bccf1df9691a1f2b39d6a07b8b19d730af90d478b137b4bc), installed Electron 44.7.0, and saved Groq/openai/gpt-oss-120b plus Gnani Prisma v3/Timbre v3/Shivani/auto settings. No defaults/preferences were saved or changed. This was an unpackaged isolated development window, not an installed product.
+
+The user explicitly started/stopped the real microphone. Gnani returned a spoken equivalent rather than a byte-identical sentence; its date correctly resolved to 11 November. Request 8e5b352d-bdce-42a2-8cfd-bb253dc12e9e returned model-declared insufficient_support, with zero claims/sources. The accepted public text was delivered before synthesis; the exact accepted response alone went to Gnani. TTS returned 161324 bytes of valid WAV, local playback reached playing then complete, and the user confirmed audibility. This proves real speech delivery of an honest missing-evidence response, NOT a factual agenda answer or verified live citation. The earlier audible confirmation also cannot turn the earlier rejected turn into a pass: TTS ran for its preceding clarification, not for the displayed rejection.
+
+| Check actually executed | Result |
+| --- | --- |
+| Pre-edit full pnpm test | 849 passed / 1 existing failure, 850 total. |
+| Initial new focused regressions before implementation | 3 failed / 296 passed: ambiguous spoken date was searched, and explicit shared Hindi intent was absent. |
+| Corrected three-file focused suite | 301/301 passed; the two later existing-client clarification preservation cases also passed without a client change. |
+| Final full pnpm test | 861 passed / the SAME 1 failure, 862 total. Only tests/providers.test.js:34:65 Groq default/list invariant fails. No provider-default change. |
+| Full lint / final changed-file lint, node syntax and git diff --check | Zero errors; full lint retains the same seven updater warnings. Final focused lint/syntax/whitespace passed. |
+| pnpm run build:renderer | Passed, Vite 6.4.4, 2261 modules. No renderer source changed afterward; no installer/ASAR build. |
+| Existing native recall-text-smoke | Explicit PASS / exit 0: synthetic TEMP SQLite, mocked LLM, blocked remote traffic; actual typed questions, citations/source intent, cancellation, dimensions/themes and close/reopen. |
+| Existing native recall-voice-smoke | Explicit PASS / exit 0: fake microphone, actual AudioWorklet/PCM, real Gnani adapter with MOCKED HTTP, synthetic SQLite/mocked LLM; Start/Stop, exact 25-second cap, text-before-speech, decode/playback, mute, cancellation, stale-resource cleanup and continuing independently owned MediaRecorder. This is not the product recorder. |
+
+### Remaining limits
+
+Live agenda/citation acceptance remains PENDING: the final fixed comparison produced three model-declared insufficiencies and one independently rejected factual claim (supported:false, languageMatched:true). Do not relabel that factual rejection as a speech/language failure, retry it until approved, assert exhaustive absence, fabricate a formal agenda, or substitute a different meeting. Real saved-data citation/source-viewer acceptance could not be demonstrated because no claims/sources were released. Production mixed meeting recording/loopback contents, physical device contention and installed/packaged behavior remain NOT TESTED. Audio ownership/code is preserved; no claim of uninterrupted real product recording is made without that runtime test. Changes remain uncommitted.
