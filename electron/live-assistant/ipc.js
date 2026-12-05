@@ -1,31 +1,28 @@
 const { createLiveAssistantController, LIMITS } = require('./controller');
-const { validateClip } = require('../providers/speech/gnani');
+const { inspectUtterance, MAX_AUDIO_BYTES } = require('./utterance');
 const { VOICES } = require('../providers/speech/orpheus');
 
-const AUDIO_BYTES = 800044; // Canonical 25-second 16 kHz mono PCM16 WAV.
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const STATUS_EVENT = 'live-assistant:event';
 const PUBLIC_ERRORS = new Set(['INVALID_REQUEST', 'INVALID_AUDIO', 'FORBIDDEN', 'UNAVAILABLE', 'DISABLED', 'BUSY', 'STALE_SESSION',
   'ROUTE_UNVERIFIED', 'PAUSED', 'RATE_LIMITED', 'CAPACITY_UNVERIFIED', 'BUDGET_EXHAUSTED', 'PROVIDER_UNAVAILABLE', 'SPEECH_UNAVAILABLE', 'STALE_TURN',
-  'GROQ_KEY_REQUIRED', 'GROQ_ACCESS_DENIED', 'PROVIDER_FAILED', 'CANCELLED', 'TIMEOUT']);
+  'GROQ_KEY_REQUIRED', 'GROQ_ACCESS_DENIED', 'PROVIDER_FAILED', 'CANCELLED', 'TIMEOUT', 'CAPTURE_CONSENT_REQUIRED',
+  'NO_SPEECH', 'UTTERANCE_EXPIRED', 'DUPLICATE_UTTERANCE', 'PLAYBACK_SUPPRESSED']);
 const LOSS_REASONS = new Set(['PERMISSION_LOST', 'DEVICE_LOST', 'INPUT_ENDED']);
 const registrations = new WeakMap();
 const fail = code => { throw Object.assign(new Error(code), { code }); };
-function exact(value, keys) {
+function exact(value, keys, optional) {
   if (!value || typeof value !== 'object' || ![Object.prototype, null].includes(Object.getPrototypeOf(value)) ||
-      Object.keys(value).length !== keys.length || keys.some(key => !Object.hasOwn(value, key))) fail('INVALID_REQUEST');
+      keys.some(key => !Object.hasOwn(value, key)) || Object.keys(value).some(key => !keys.includes(key) && !optional.includes(key))) fail('INVALID_REQUEST');
 }
 function id(value) { if (typeof value !== 'string' || !UUID.test(value)) fail('INVALID_REQUEST'); }
 
 function audioInput(audio, mimeType) {
   if (mimeType !== 'audio/wav' || !(audio instanceof ArrayBuffer || audio instanceof Uint8Array) ||
-      (audio instanceof Uint8Array && !(audio.buffer instanceof ArrayBuffer)) || audio.byteLength > AUDIO_BYTES) fail('INVALID_AUDIO');
+      (audio instanceof Uint8Array && !(audio.buffer instanceof ArrayBuffer)) || audio.byteLength > MAX_AUDIO_BYTES) fail('INVALID_AUDIO');
   // Copy the exact view before validating. The provider never receives the sender's backing buffer.
   const owned = Buffer.from(audio instanceof ArrayBuffer ? new Uint8Array(audio) : audio);
-  let info;
-  try { info = validateClip(owned); } catch { fail('INVALID_AUDIO'); }
-  if (info.sampleRate !== 16000 || info.durationSeconds <= 0) fail('INVALID_AUDIO');
-  return { audio: owned, audioMs: Math.ceil(info.durationSeconds * 1000) };
+  return { audio: owned, ...inspectUtterance(owned) };
 }
 
 function registerLiveAssistantIpc({ ipcMain, getMainWindow, ...options }) {
@@ -87,7 +84,7 @@ function registerLiveAssistantIpc({ ipcMain, getMainWindow, ...options }) {
     for (const [name, listener] of current.listeners) contents.on(name, listener);
     window.once('closed', detach);
   }
-  function handle(name, keys, action) {
+  function handle(name, keys, action, optional = []) {
     const channel = `live-assistant:${name}`;
     handlers.push(channel);
     const failure = error => ({ ok: false, code: PUBLIC_ERRORS.has(error?.code) ? error.code : 'UNAVAILABLE' });
@@ -95,7 +92,7 @@ function registerLiveAssistantIpc({ ipcMain, getMainWindow, ...options }) {
       try {
         const owner = watch?.owner;
         if (!owner || event?.sender !== owner.contents || event.senderFrame !== owner.frame || !ownerAlive(owner)) fail('FORBIDDEN');
-        exact(data, keys);
+        exact(data, keys, optional);
         if (keys.includes('sessionId')) id(data.sessionId);
         if (keys.includes('turnId')) id(data.turnId);
         if (keys.includes('testId')) id(data.testId);
@@ -113,10 +110,11 @@ function registerLiveAssistantIpc({ ipcMain, getMainWindow, ...options }) {
     return controller.testOrpheus(owner, testId, voice);
   });
   handle('cancel-test', ['testId'], (owner, { testId }) => controller.cancelTest(owner, testId));
-  handle('start', ['mode'], (owner, { mode }) => {
+  handle('start', ['mode'], (owner, { mode, language = 'auto', acknowledgeAllSystem = false }) => {
     if (mode !== 'text-only' && mode !== 'routed') fail('INVALID_REQUEST');
-    return controller.start(owner, mode);
-  });
+    if (!['auto', 'en'].includes(language) || typeof acknowledgeAllSystem !== 'boolean') fail('INVALID_REQUEST');
+    return controller.start(owner, mode, language, acknowledgeAllSystem);
+  }, ['language', 'acknowledgeAllSystem']);
   for (const command of ['pause', 'resume', 'stop']) {
     handle(command, ['sessionId'], (owner, { sessionId }) => controller[command](owner, sessionId));
   }
@@ -132,9 +130,11 @@ function registerLiveAssistantIpc({ ipcMain, getMainWindow, ...options }) {
     if (typeof text !== 'string' || text.length > LIMITS.textBytes || Buffer.byteLength(text) > LIMITS.textBytes || !text.trim()) fail('INVALID_REQUEST');
     return { text };
   }));
-  handle('submit-audio', ['sessionId', 'audio', 'mimeType'], (owner, { sessionId, audio, mimeType }) => controller.submit(owner, sessionId, mode => {
+  handle('submit-audio', ['sessionId', 'audio', 'mimeType', 'utteranceId', 'capturedAt'], (owner, { sessionId, audio, mimeType, utteranceId, capturedAt }) => controller.submit(owner, sessionId, mode => {
     if (mode !== 'routed') fail('ROUTE_UNVERIFIED');
-    return audioInput(audio, mimeType);
+    id(utteranceId);
+    if (!Number.isSafeInteger(capturedAt) || capturedAt < 0) fail('INVALID_REQUEST');
+    return { ...audioInput(audio, mimeType), utteranceId, capturedAt };
   }));
   handle('speak', ['sessionId', 'turnId'], (owner, { sessionId, turnId }) => controller.speak(owner, sessionId, turnId));
   const registration = { attachMainWindow, refresh: controller.refresh, meetingEnded: controller.meetingEnded,

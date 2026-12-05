@@ -22,6 +22,7 @@ import { markScrollRestore, cancelScrollRestore } from './lib/scrollMemory.js';
 import LogsViewer from './components/LogsViewer.jsx';
 import RecordingBar from './components/RecordingBar.jsx';
 import { audioMeter } from './lib/audioMeter.js';
+import { createLiveAssistantInput } from './lib/liveAssistantInput.js';
 import { isMac, isWindows } from './lib/os.js';
 import { IconButton, StatusDot, useConfirmDialog } from './components/ui/index.jsx';
 
@@ -619,6 +620,7 @@ export default function App() {
     theme, setTheme,
     isRecording, recordingSessionId, recordingStartedAt,
     startRecording, stopRecording,
+    createLiveAssistantInput,
     processing, trackProcessing,
     openSession, openSessionById,
     addToast,

@@ -1,11 +1,13 @@
-const { randomUUID } = require('node:crypto');
+const { randomUUID, createHash } = require('node:crypto');
 const { createBudget } = require('./budget');
+const { MAX_AGE_MS, ECHO_TAIL_MS, MIN_BILLED_MS } = require('./utterance');
 
 const LIMITS = Object.freeze({ sessionMs: 20 * 60000, turnMs: 35000, textBytes: 2000, promptBytes: 6000, completionTokens: 256, speechCharacters: 200 });
 const err = code => Object.assign(new Error(code), { code });
 const textFits = (value, max) => typeof value === 'string' && value.trim() && Buffer.byteLength(value) <= max;
 const NETWORK_SAMPLE = 'This is a MeetScribe speech test.';
 const NETWORK_COST = Object.freeze({ ttsRequests: 1, ttsCharacters: NETWORK_SAMPLE.length });
+const MINIMUM_STT_COST = Object.freeze({ sttRequests: 1, sttAudioMs: 1, sttBilledMs: MIN_BILLED_MS });
 
 function createLiveAssistantController({
   getEnabled, isAvailable, ownerAlive, send, getMeetingKey = () => null,
@@ -22,6 +24,11 @@ function createLiveAssistantController({
   function emit(current, type, fields = {}) {
     if (ownerAlive(current.owner)) send(current.owner, { type, sessionId: current.id, ...fields });
   }
+  function suppressPlayback(current, active) {
+    current.captureSuppressed = active;
+    if (!active) current.captureBlockedUntil = now() + ECHO_TAIL_MS;
+    emit(current, 'capture-suppression', { active, until: current.captureBlockedUntil });
+  }
   function cancelTurn(current) {
     const turn = current.turn;
     current.turn = null;
@@ -29,6 +36,7 @@ function createLiveAssistantController({
     clearTimeout(turn.timer);
     turn.abort.abort();
     try { turn.stopPlayback?.(); } catch { /* The route signal is already aborted. */ }
+    if (turn.kind === 'speech') suppressPlayback(current, false);
   }
   function pause(current, reason, deniedCost = null) {
     current.state = 'paused';
@@ -73,7 +81,8 @@ function createLiveAssistantController({
   }
   function view(current) {
     return { sessionId: current.id, mode: current.mode, state: current.state, muted: current.muted,
-      expiresAt: current.expiresAt, activeTurnId: current.turn?.id ?? null, speakableTurnId: current.speech?.answerTurnId ?? null };
+      expiresAt: current.expiresAt, language: current.language, captureBlockedUntil: current.captureBlockedUntil,
+      activeTurnId: current.turn?.id ?? null, speakableTurnId: current.speech?.answerTurnId ?? null };
   }
   function ready(current) {
     if (current.state !== 'active') throw err('PAUSED');
@@ -110,6 +119,11 @@ function createLiveAssistantController({
         if (session?.state === 'active') pause(session, 'RATE_LIMITED');
         throw err('CANCELLED');
       }
+      if (session === current && current.turn === turn &&
+          ['MODEL_UNAVAILABLE', 'GROQ_KEY_REQUIRED', 'GROQ_ACCESS_DENIED'].includes(error?.code)) {
+        pause(current, error.code);
+        throw err('CANCELLED');
+      }
       throw error;
     } finally {
       transport = null;
@@ -124,6 +138,7 @@ function createLiveAssistantController({
       emit(current, 'turn-ended', { turnId: turn.id, reason: 'TURN_TIMEOUT' });
     }, turn.expiresAt - now());
     turn.timer.unref?.();
+    if (kind === 'speech') suppressPlayback(current, true);
     emit(current, 'turn-started', { turnId: turn.id, kind });
     async function execute() {
       let reason = 'COMPLETED';
@@ -131,12 +146,13 @@ function createLiveAssistantController({
         currentTurn(current, turn);
         await run(turn);
         currentTurn(current, turn);
-      } catch {
-        reason = 'PROVIDER_FAILED';
+      } catch (error) {
+        reason = ['NO_SPEECH', 'TIMEOUT'].includes(error?.code) ? error.code : 'PROVIDER_FAILED';
       } finally {
         if (session === current && current.turn === turn) {
           current.turn = null;
           clearTimeout(turn.timer);
+          if (kind === 'speech') suppressPlayback(current, false);
           emit(current, 'turn-ended', { turnId: turn.id, reason, speakable: current.speech?.answerTurnId === turn.id });
         }
       }
@@ -147,19 +163,35 @@ function createLiveAssistantController({
   const canSpeak = current => Boolean(current.route && !current.muted && providers.synthesize &&
     typeof current.route.play === 'function' && typeof current.route.stopPlayback === 'function');
 
+  function acceptUtterance(current, input) {
+    const time = now();
+    if (time - input.capturedAt >= MAX_AGE_MS || input.capturedAt > time + 250 || input.capturedAt < current.listenSince) {
+      throw err('UTTERANCE_EXPIRED');
+    }
+    if (current.captureSuppressed || (current.captureBlockedUntil && input.capturedAt - input.audioMs < current.captureBlockedUntil)) {
+      throw err('PLAYBACK_SUPPRESSED');
+    }
+    const hash = createHash('sha256').update(input.audio).digest('hex');
+    for (const [key, expires] of current.recentClips) if (expires <= time) current.recentClips.delete(key);
+    if (current.utterances.has(input.utteranceId) || current.recentClips.has(hash)) throw err('DUPLICATE_UTTERANCE');
+    if (current.utterances.size >= 128) throw err('BUDGET_EXHAUSTED');
+    current.utterances.add(input.utteranceId);
+    current.recentClips.set(hash, time + MAX_AGE_MS);
+  }
+
   return {
     refresh,
     status(owner) {
       refresh();
       const groqKeyConfigured = isAvailable() && getGroqKeyConfigured();
-      return { available: isAvailable(), enabled: getEnabled(), retryAt: budget.retryAt(),
+      return { available: isAvailable(), enabled: getEnabled(), retryAt: budget.retryAt(), sttUsage: budget.sttUsage(),
         groqKeyConfigured,
         networkTestBlock: availability() || (!groqKeyConfigured ? 'GROQ_KEY_REQUIRED' : null) ||
           (!providers.synthesize ? 'PROVIDER_UNAVAILABLE' : null) || budget.check(NETWORK_COST),
         routedAvailable: isAvailable() && getEnabled() && Boolean(getVerifiedRoute(owner)?.signal?.aborted === false),
         session: session && sameOwner(session.owner, owner) ? view(session) : null };
     },
-    start(owner, mode) {
+    start(owner, mode, language, acknowledgeAllSystem) {
       refresh();
       const closed = availability();
       if (closed) throw err(closed);
@@ -168,7 +200,14 @@ function createLiveAssistantController({
       if (budget.retryAt()) throw err('RATE_LIMITED');
       const route = mode === 'routed' ? getVerifiedRoute(owner) : null;
       if (mode === 'routed' && (!route || route.signal?.aborted !== false)) throw err('ROUTE_UNVERIFIED');
-      const current = { id: randomUUID(), owner, mode, route, meetingKey: getMeetingKey(),
+      if (mode === 'routed' && !acknowledgeAllSystem) throw err('CAPTURE_CONSENT_REQUIRED');
+      if (mode === 'routed') {
+        if (!providers.transcribe) throw err('PROVIDER_UNAVAILABLE');
+        const denied = budget.check(MINIMUM_STT_COST);
+        if (denied) throw err(denied);
+      }
+      const current = { id: randomUUID(), owner, mode, language, route, meetingKey: getMeetingKey(), listenSince: now(),
+        captureSuppressed: false, captureBlockedUntil: 0, utterances: new Set(), recentClips: new Map(),
         state: 'active', muted: true, speechEpoch: 0, turn: null, speech: null, expiresAt: now() + LIMITS.sessionMs };
       session = current;
       current.onRouteLost = () => { if (session === current) end(current, 'ROUTE_LOST'); };
@@ -183,9 +222,10 @@ function createLiveAssistantController({
       const current = owned(owner, id);
       if (current.state !== 'paused') return view(current);
       if (transport) throw err('BUSY');
-      const denied = budget.check(current.deniedCost || {});
+      const denied = budget.check(current.deniedCost || (current.mode === 'routed' ? MINIMUM_STT_COST : {}));
       if (denied) throw err(denied);
       current.state = 'active';
+      current.listenSince = now();
       current.deniedCost = null;
       emit(current, 'resumed');
       return view(current);
@@ -206,17 +246,21 @@ function createLiveAssistantController({
       const current = owned(owner, id);
       ready(current);
       const input = readInput(current.mode);
-      if (!providers.prepareAnswer || !providers.generate || (input.audio && !providers.transcribe)) throw err('PROVIDER_UNAVAILABLE');
+      const answerAvailable = providers.prepareAnswer && providers.generate;
+      if (input.audio ? !providers.transcribe : !answerAvailable) throw err('PROVIDER_UNAVAILABLE');
+      if (input.audio) acceptUtterance(current, input);
       current.speech = null;
       const speechEpoch = current.speechEpoch;
       return launch(current, 'answer', async turn => {
         let question = input.text;
         if (input.audio) {
-          const sttCost = { sttRequests: 1, sttAudioMs: input.audioMs, sttBilledMs: Math.max(10000, input.audioMs) };
-          question = await dispatch(current, turn, sttCost, signal => providers.transcribe({ audio: input.audio, signal }));
+          const sttCost = { sttRequests: 1, sttAudioMs: input.audioMs, sttBilledMs: Math.max(MIN_BILLED_MS, input.audioMs) };
+          question = await dispatch(current, turn, sttCost, signal => providers.transcribe({ audio: input.audio, language: current.language, signal }));
           currentTurn(current, turn);
         }
+        if (typeof question === 'string' && !question.trim()) throw err('NO_SPEECH');
         if (!textFits(question, LIMITS.textBytes)) throw err('INVALID_TRANSCRIPT');
+        if (!answerAvailable) return; // Stage 06 can transcribe before the answer provider is wired.
         // The main-owned preparation step supplies the entire prompt and output validator.
         const plan = providers.prepareAnswer(question, turn.abort.signal);
         if (!plan) return;

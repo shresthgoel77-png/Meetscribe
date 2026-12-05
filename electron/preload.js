@@ -101,7 +101,9 @@ contextBridge.exposeInMainWorld('meetscribe', {
     status: () => ipcRenderer.invoke('live-assistant:status'),
     testOrpheus: (testId, voice) => ipcRenderer.invoke('live-assistant:test-orpheus', { testId, voice }),
     cancelTest: (testId) => ipcRenderer.invoke('live-assistant:cancel-test', { testId }),
-    start: (mode) => ipcRenderer.invoke('live-assistant:start', { mode }),
+    start: (mode, language, acknowledgeAllSystem) => ipcRenderer.invoke('live-assistant:start', {
+      mode, ...(language === undefined ? {} : { language }), ...(acknowledgeAllSystem === undefined ? {} : { acknowledgeAllSystem }),
+    }),
     pause: (sessionId) => ipcRenderer.invoke('live-assistant:pause', { sessionId }),
     resume: (sessionId) => ipcRenderer.invoke('live-assistant:resume', { sessionId }),
     stop: (sessionId) => ipcRenderer.invoke('live-assistant:stop', { sessionId }),
@@ -111,12 +113,14 @@ contextBridge.exposeInMainWorld('meetscribe', {
       if (typeof text !== 'string' || text.length > 2000) return Promise.resolve({ ok: false, code: 'INVALID_REQUEST' });
       return ipcRenderer.invoke('live-assistant:submit-text', { sessionId, text });
     },
-    submitAudio: (sessionId, audio) => {
+    submitAudio: (sessionId, audio, utteranceId, capturedAt) => {
       if (!(audio instanceof ArrayBuffer || audio instanceof Uint8Array) ||
-          (audio instanceof Uint8Array && !(audio.buffer instanceof ArrayBuffer)) || audio.byteLength > 800044) {
+          (audio instanceof Uint8Array && !(audio.buffer instanceof ArrayBuffer)) || audio.byteLength > 256044) {
         return Promise.resolve({ ok: false, code: 'INVALID_AUDIO' });
       }
-      return ipcRenderer.invoke('live-assistant:submit-audio', { sessionId, audio: new Uint8Array(audio instanceof ArrayBuffer ? audio.slice(0) : audio), mimeType: 'audio/wav' });
+      return ipcRenderer.invoke('live-assistant:submit-audio', {
+        sessionId, audio: new Uint8Array(audio instanceof ArrayBuffer ? audio.slice(0) : audio), mimeType: 'audio/wav', utteranceId, capturedAt,
+      });
     },
     speak: (sessionId, turnId) => ipcRenderer.invoke('live-assistant:speak', { sessionId, turnId }),
     onEvent: (callback) => {

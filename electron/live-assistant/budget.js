@@ -37,6 +37,7 @@ function createBudget({ getAccountGrant, now }) {
       retryAt = Math.max(retryAt, time + Math.max(1000, Math.min(delay, Number.MAX_SAFE_INTEGER - time)));
     },
     retryAt: () => now() < retryAt ? retryAt : null,
+    sttUsage: () => ({ requests: used.sttRequests, audioSeconds: used.sttAudioMs / 1000, billedSeconds: used.sttBilledMs / 1000 }),
   };
 }
 

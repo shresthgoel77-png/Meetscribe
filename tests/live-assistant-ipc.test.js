@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
@@ -41,8 +42,8 @@ function fixture({ url = URL, enabled = true, available = true, routeVerified = 
   attach();
   const event = () => ({ sender: windows.active.webContents, senderFrame: windows.active.webContents.mainFrame });
   const call = (name, body, sender = event()) => handlers.get(`live-assistant:${name}`)(sender, body);
-  const start = (mode = 'text-only') => {
-    const reply = call('start', { mode });
+  const start = (mode = 'text-only', language = 'auto') => {
+    const reply = call('start', { mode, language, acknowledgeAllSystem: mode === 'routed' });
     expect(reply.ok).toBe(true);
     return reply.value.sessionId;
   };
@@ -51,15 +52,17 @@ function fixture({ url = URL, enabled = true, available = true, routeVerified = 
 }
 afterEach(() => { for (const registration of registrations.splice(0)) registration.dispose(); vi.useRealTimers(); });
 
-function wav(ms = 100, rate = 16000) {
+function wav(ms = 100, rate = 16000, amplitude = 2000) {
   const dataBytes = ms * rate / 1000 * 2;
   const buffer = Buffer.alloc(44 + dataBytes);
   buffer.write('RIFF'); buffer.writeUInt32LE(buffer.length - 8, 4); buffer.write('WAVEfmt ', 8);
   buffer.writeUInt32LE(16, 16); buffer.writeUInt16LE(1, 20); buffer.writeUInt16LE(1, 22);
   buffer.writeUInt32LE(rate, 24); buffer.writeUInt32LE(rate * 2, 28); buffer.writeUInt16LE(2, 32); buffer.writeUInt16LE(16, 34);
-  buffer.write('data', 36); buffer.writeUInt32LE(dataBytes, 40); buffer.writeInt16LE(200, 44);
+  buffer.write('data', 36); buffer.writeUInt32LE(dataBytes, 40);
+  for (let offset = 44; offset < buffer.length; offset += 2) buffer.writeInt16LE(amplitude, offset);
   return buffer;
 }
+const clip = (sessionId, audio = wav(), extra = {}) => ({ sessionId, audio, mimeType: 'audio/wav', utteranceId: randomUUID(), capturedAt: Date.now(), ...extra });
 
 describe('Live Assistant IPC ownership and gating', () => {
   it.each(['disabled', 'unavailable'])('rejects %s work before route lookup or provider calls', gate => {
@@ -104,7 +107,7 @@ describe('Live Assistant IPC ownership and gating', () => {
     expect(env.call('pause', { sessionId: STALE }).code).toBe('STALE_SESSION');
     expect(env.call('mute', { sessionId: id, muted: 'false' }).code).toBe('INVALID_REQUEST');
     expect(env.call('submit-text', { sessionId: id, text: 'é'.repeat(1001) }).code).toBe('INVALID_REQUEST');
-    expect(env.call('submit-audio', { sessionId: id, mimeType: 'audio/wav', audio: wav() }).code).toBe('ROUTE_UNVERIFIED');
+    expect(env.call('submit-audio', clip(id)).code).toBe('ROUTE_UNVERIFIED');
     expect(env.call('speak', { sessionId: id, turnId: STALE }).code).toBe('SPEECH_UNAVAILABLE');
     expect(env.call('stop', { sessionId: id }).ok).toBe(true);
     expect(env.call('pause', { sessionId: id }).code).toBe('STALE_SESSION');
@@ -144,11 +147,76 @@ describe('Live Assistant IPC ownership and gating', () => {
 });
 
 describe('Live Assistant turns, cancellation and budgets', () => {
+  it('requires approved loopback and a verified STT budget before starting a routed session', () => {
+    const approved = fixture({ routeVerified: true });
+    expect(approved.call('start', { mode: 'routed' }).code).toBe('CAPTURE_CONSENT_REQUIRED');
+    const noGrant = fixture({ routeVerified: true, grantLimits: null });
+    expect(noGrant.call('start', { mode: 'routed', acknowledgeAllSystem: true }).code).toBe('CAPACITY_UNVERIFIED');
+    expect(noGrant.providers.transcribe).not.toHaveBeenCalled();
+  });
+
+  it('drops silence, stale timestamps, duplicate IDs and repeated WAVs before metering', async () => {
+    const env = fixture({ routeVerified: true });
+    const id = env.start('routed', 'en');
+    expect(env.call('submit-audio', clip(id, wav(100, 16000, 0))).code).toBe('NO_SPEECH');
+    expect(env.call('submit-audio', clip(id, wav(), { capturedAt: Date.now() - 5001 })).code).toBe('UTTERANCE_EXPIRED');
+    expect(env.call('submit-audio', clip(id, wav(), { capturedAt: Date.now() + 1000 })).code).toBe('UTTERANCE_EXPIRED');
+    const recorded = clip(id);
+    expect(env.call('submit-audio', recorded).ok).toBe(true);
+    await settle();
+    expect(env.call('submit-audio', { ...recorded, audio: wav(100, 16000, 2456) }).code).toBe('DUPLICATE_UTTERANCE');
+    expect(env.call('submit-audio', clip(id)).code).toBe('DUPLICATE_UTTERANCE');
+    expect(env.providers.transcribe).toHaveBeenCalledExactlyOnceWith({ audio: recorded.audio, language: 'en', signal: expect.any(AbortSignal) });
+    expect(env.call('status').value.sttUsage.requests).toBe(1);
+  });
+
+  it('retains a 429 cooldown, pauses the routed session and drops work during pause', async () => {
+    vi.useFakeTimers();
+    const env = fixture({ routeVerified: true });
+    const id = env.start('routed');
+    env.providers.transcribe.mockRejectedValueOnce(Object.assign(new Error('private'), { status: 429, retryAfterMs: 23000 }));
+    expect(env.call('submit-audio', clip(id)).ok).toBe(true);
+    await settle();
+    expect(env.call('status').value.retryAt).toBe(Date.now() + 23000);
+    expect(env.call('submit-audio', clip(id)).code).toBe('PAUSED');
+    expect(env.call('resume', { sessionId: id }).code).toBe('RATE_LIMITED');
+    expect(env.providers.transcribe).toHaveBeenCalledOnce();
+    expect(env.providers.prepareAnswer).not.toHaveBeenCalled();
+  });
+
+  it('discards empty provider text and supports STT without a later-stage answer provider', async () => {
+    const env = fixture({ routeVerified: true });
+    const id = env.start('routed');
+    env.options.providers.prepareAnswer = null;
+    env.options.providers.generate = null;
+    env.providers.transcribe.mockResolvedValueOnce('  ');
+    env.call('submit-audio', clip(id)); await settle();
+    expect(env.events().at(-1)).toMatchObject({ type: 'turn-ended', reason: 'NO_SPEECH' });
+    env.call('submit-audio', clip(id, wav(100, 16000, 3100))); await settle();
+    expect(env.events().at(-1)).toMatchObject({ type: 'turn-ended', reason: 'COMPLETED' });
+    expect(JSON.stringify(env.events())).not.toContain('Remote speech sample');
+  });
+
+  it('rejects an utterance that overlapped speech playback or its 900 ms tail even if submitted later', async () => {
+    vi.useFakeTimers();
+    const env = fixture({ routeVerified: true });
+    const id = env.start('routed');
+    env.call('mute', { sessionId: id, muted: false });
+    const answer = env.call('submit-text', { sessionId: id, text: 'question' }); await settle();
+    env.call('speak', { sessionId: id, turnId: answer.value.turnId }); await settle();
+    await vi.advanceTimersByTimeAsync(950);
+    expect(env.call('submit-audio', clip(id)).code).toBe('PLAYBACK_SUPPRESSED');
+    expect(env.providers.transcribe).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(env.call('submit-audio', clip(id)).ok).toBe(true);
+    await settle();
+  });
+
   it('validates and copies bounded PCM before STT, charging billed and actual duration', async () => {
     const env = fixture({ routeVerified: true, grantLimits: { ...limits, sttBilledMs: 10000 } });
     const sessionId = env.start('routed');
-    const submit = (audio, mimeType = 'audio/wav') => env.call('submit-audio', { sessionId, audio, mimeType });
-    for (const bad of [wav().subarray(0, -1), wav(100, 8000), new Uint8Array(800045), new DataView(new ArrayBuffer(44)), new Uint8Array(new SharedArrayBuffer(44))]) {
+    const submit = (audio, mimeType = 'audio/wav') => env.call('submit-audio', clip(sessionId, audio, { mimeType }));
+    for (const bad of [wav().subarray(0, -1), wav(100, 8000), new Uint8Array(256045), new DataView(new ArrayBuffer(44)), new Uint8Array(new SharedArrayBuffer(44))]) {
       expect(submit(bad).code).toBe('INVALID_AUDIO');
     }
     expect(submit(wav(), 'audio/webm').code).toBe('INVALID_AUDIO');
@@ -158,7 +226,9 @@ describe('Live Assistant turns, cancellation and budgets', () => {
     surrounding.fill(0);
     expect(env.providers.transcribe.mock.calls[0][0].audio).toEqual(audio);
     await settle();
-    expect(submit(audio.buffer.slice(audio.byteOffset, audio.byteOffset + audio.byteLength)).ok).toBe(true);
+    expect(env.call('status').value.sttUsage).toEqual({ requests: 1, audioSeconds: 0.1, billedSeconds: 10 });
+    const second = wav(100, 16000, 2410);
+    expect(submit(second.buffer.slice(second.byteOffset, second.byteOffset + second.byteLength)).ok).toBe(true);
     await settle();
     expect(env.providers.transcribe).toHaveBeenCalledOnce();
     expect(env.call('status').value.session.state).toBe('paused');
@@ -188,7 +258,7 @@ describe('Live Assistant turns, cancellation and budgets', () => {
     let finish;
     env.providers.transcribe.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
     const sessionId = env.start('routed');
-    const turn = env.call('submit-audio', { sessionId, audio: wav(), mimeType: 'audio/wav' });
+    const turn = env.call('submit-audio', clip(sessionId));
     const signal = env.providers.transcribe.mock.calls[0][0].signal;
     expect(env.call('submit-text', { sessionId, text: 'concurrent' }).code).toBe('BUSY');
     const { sender } = env.event();

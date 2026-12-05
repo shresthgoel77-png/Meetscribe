@@ -1811,6 +1811,9 @@ app.whenReady().then(async () => {
     getMeetingKey: () => meetingDetector.activeMeeting()?.key ?? null,
     // Stage 03 has no verified live route, and no account grant has been established.
     providers: {
+      transcribe: ({ audio, language, signal }) => require('./providers/stt/groq-live').transcribeUtterance({
+        audio, language, signal, apiKey: store.get('groqApiKey'),
+      }),
       synthesize: ({ text, voice = store.get('liveAssistant')?.voice, signal }) => require('./providers/speech/orpheus').synthesize({
         text, voice, signal, config: { groqApiKey: store.get('groqApiKey') },
       }),
