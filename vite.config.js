@@ -20,6 +20,7 @@ export default defineConfig({
         main: path.resolve(__dirname, 'renderer/index.html'),
         overlay: path.resolve(__dirname, 'renderer/overlay.html'),
         recall: path.resolve(__dirname, 'renderer/recall.html'),
+        audioProof: path.resolve(__dirname, 'renderer/live-assistant-proof.html'),
       },
     },
   },

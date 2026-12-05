@@ -83,7 +83,7 @@ export function Switch({ checked, onChange, label, id, disabled }) {
 // `iconOnly`: icons without text; each label becomes the button's accessible name and tooltip.
 export function SegmentedControl({
   options, value, onChange, label, role = 'tablist', size = 'md',
-  revealIcon = false, iconOnly = false, disabled = false, className = '',
+  revealIcon = false, iconOnly = false, disabled = false, className = '', idPrefix,
 }) {
   const refs = useRef([]);
   const isTabs = role === 'tablist';
@@ -115,6 +115,8 @@ export function SegmentedControl({
             ref={(el) => { refs.current[idx] = el; }}
             type="button"
             role={isTabs ? 'tab' : 'radio'}
+            id={isTabs && idPrefix ? `${idPrefix}-tab-${opt.value}` : undefined}
+            aria-controls={isTabs && idPrefix ? `${idPrefix}-panel-${opt.value}` : undefined}
             aria-selected={isTabs ? selected : undefined}
             aria-checked={isTabs ? undefined : selected}
             tabIndex={selected ? 0 : -1}

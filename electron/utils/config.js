@@ -4,8 +4,20 @@ const { sttRegistry, llmRegistry, providerConfigKeys } = require('../providers')
 const { migrateLegacyModels } = require('./configMigration');
 const { DEFAULT_MAC_CAPTURE_STRATEGY, normalizeMacCaptureStrategy } = require('../audio/mac-capture');
 const recallShortcut = require('./recall-shortcut.json');
+const liveAssistant = require('../live-assistant/preferences.json');
 
 const schema = {
+  liveAssistant: {
+    type: 'object',
+    default: liveAssistant.defaults,
+    required: ['enabled'],
+    additionalProperties: false,
+    properties: {
+      enabled: { type: 'boolean' },
+      language: { enum: liveAssistant.languages },
+      voice: { enum: liveAssistant.voices },
+    },
+  },
   notionToken: {
     type: 'string',
     default: '',
@@ -222,6 +234,7 @@ function getConfig() {
 
   return {
     ...providerFields,
+    liveAssistant: { ...liveAssistant.defaults, ...store.get('liveAssistant') },
     notionToken,
     notionApiKey:              notionToken,
     notionDatabaseId:          notionDbId,
@@ -283,8 +296,20 @@ function validateRecallShortcut(value) {
   }
 }
 
+function validateLiveAssistantSetting(key, value) {
+  if (typeof key !== 'string') return;
+  if (key.startsWith('liveAssistant.') || (key === 'liveAssistant' && (!value || typeof value !== 'object' ||
+      Array.isArray(value) || !Object.hasOwn(value, 'enabled') || typeof value.enabled !== 'boolean' ||
+      Object.keys(value).some(field => !Object.hasOwn(liveAssistant.defaults, field)) ||
+      (Object.hasOwn(value, 'language') && !liveAssistant.languages.includes(value.language)) ||
+      (Object.hasOwn(value, 'voice') && !liveAssistant.voices.includes(value.voice))))) {
+    throw new Error('Live Assistant settings require a valid opt-in, language, and voice.');
+  }
+}
+
 function setConfig(key, value) {
   if (key === 'recallShortcut') validateRecallShortcut(value);
+  validateLiveAssistantSetting(key, value);
   store.set(key, value);
   // Keep key aliases in sync
   if (key === 'notionApiKey') store.set('notionToken', value);
@@ -300,6 +325,7 @@ function setConfig(key, value) {
 function setMultipleConfig(updates) {
   // Reject before any unrelated setting/alias is written by a mixed Settings save.
   if (Object.hasOwn(updates, 'recallShortcut')) validateRecallShortcut(updates.recallShortcut);
+  for (const [key, value] of Object.entries(updates)) validateLiveAssistantSetting(key, value);
   for (const [key, value] of Object.entries(updates)) {
     setConfig(key, value);
   }

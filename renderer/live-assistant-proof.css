@@ -1,0 +1,13 @@
+body { color: #e9edf5; background: #141820; font: 15px/1.5 system-ui, sans-serif; margin: 0; }
+main { max-width: 880px; margin: auto; padding: 28px; }
+h1 { font-size: 26px; } h2 { font-size: 20px; margin-top: 30px; }
+label { display: block; margin: 10px 0; }
+button, input, select, textarea { font: inherit; }
+button { margin: 6px 8px 6px 0; padding: 8px 12px; cursor: pointer; }
+input[type=text], select, textarea { box-sizing: border-box; width: 100%; padding: 7px; }
+textarea, pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 3px solid #88c7ff; outline-offset: 2px; }
+#status { border: 1px solid #88c7ff; padding: 12px; }
+#stop { background: #ffb9ae; color: #23120e; font-weight: 700; }
+.proof-controls { position: sticky; top: 0; background: #141820; padding: 6px 0; z-index: 1; }
+.proof-controls p { margin: 4px 0; }

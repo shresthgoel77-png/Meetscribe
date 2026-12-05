@@ -28,7 +28,7 @@ const withoutRecall = obj => Object.fromEntries(Object.entries(obj).filter(([key
 function loadConfig(seed = {}) {
   // Run the actual CommonJS module with an injected, schema-validating in-memory store.
   // The real electron-store constructor is NEVER imported or invoked; no user profile is opened.
-  const allowed = new Set(['../services/prompts', '../providers', './configMigration', '../audio/mac-capture', './recall-shortcut.json']);
+  const allowed = new Set(['../services/prompts', '../providers', './configMigration', '../audio/mac-capture', './recall-shortcut.json', '../live-assistant/preferences.json']);
   let schema;
   let data;
   let name;
@@ -61,6 +61,33 @@ function loadConfig(seed = {}) {
   run(injectedRequire, module);
   return { config: module.exports, schema, name, writes, fetch, snapshot: () => structuredClone(data) };
 }
+
+describe('Live Assistant config', () => {
+  it('defaults off and saves only the namespaced opt-in alongside existing settings', () => {
+    const { config, writes } = loadConfig();
+    expect(config.getConfig().liveAssistant).toEqual({ enabled: false, language: 'en', voice: 'hannah' });
+    expect(writes).toEqual([]);
+    config.setMultipleConfig({ theme: 'dark', liveAssistant: { enabled: true } });
+    expect(config.getConfig()).toMatchObject({ theme: 'dark', liveAssistant: { enabled: true } });
+    config.setConfig('liveAssistant', { enabled: false });
+    expect(config.getConfig().liveAssistant).toEqual({ enabled: false, language: 'en', voice: 'hannah' });
+  });
+  it('round-trips a supported English voice alongside the opt-in', () => {
+    const { config } = loadConfig({ liveAssistant: { enabled: true } });
+    expect(config.getConfig().liveAssistant).toEqual({ enabled: true, language: 'en', voice: 'hannah' });
+    config.setConfig('liveAssistant', { enabled: true, language: 'en', voice: 'troy' });
+    expect(config.getConfig().liveAssistant).toEqual({ enabled: true, language: 'en', voice: 'troy' });
+  });
+
+  it.each([
+    { liveAssistant: { enabled: 'true' } }, { liveAssistant: { enabled: true, verifiedRoute: true } }, { 'liveAssistant.enabled': true },
+    { liveAssistant: { enabled: true, language: 'hi' } }, { liveAssistant: { enabled: true, voice: 'unsupported' } },
+  ])('rejects malformed or dotted Live Assistant settings before unrelated writes', update => {
+    const { config, writes } = loadConfig();
+    expect(() => config.setMultipleConfig({ theme: 'dark', ...update })).toThrow('Live Assistant settings');
+    expect(writes).toEqual([]);
+  });
+});
 
 describe('Recall config defaults and readback', () => {
   it.each(['', 'CommandOrControl+Shift+Space', 'ctrl+alt+f24', 'Meta+Plus', 'Alt+Num3', 'Ctrl+/', 'F1'])('accepts shortcut syntax without OS registration: %s', value => {

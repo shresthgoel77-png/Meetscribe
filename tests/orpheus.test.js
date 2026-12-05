@@ -19,6 +19,14 @@ function riff(...chunks) {
   return audio;
 }
 
+function streamedWav(...chunks) {
+  const audio = riff(...chunks);
+  const lastChunk = chunks.at(-1);
+  audio.writeUInt32LE(0xffffffff, 4);
+  audio.writeUInt32LE(0xffffffff, audio.length - lastChunk.length + 4);
+  return audio;
+}
+
 function pcmFormat() {
   const format = Buffer.alloc(16);
   format.writeUInt16LE(1, 0);
@@ -91,6 +99,15 @@ describe('Live Assistant Orpheus TTS', () => {
     expect(JSON.parse(fetchImpl.mock.calls[0][1].body).voice).toBe('hannah');
   });
 
+  it('finalizes Groq WAV sizes around a LIST chunk and retains the PCM samples', async () => {
+    const list = chunk('LIST', Buffer.concat([Buffer.from('INFO'), chunk('ISFT', Buffer.from('Lavf61.7.100\0\0'))]));
+    const audio = streamedWav(fmt, list, data);
+    const result = await speak(async () => reply(audio));
+    expect(result).toEqual({
+      audio: Uint8Array.from(riff(fmt, list, data)), mimeType: 'audio/wav', sampleRate: 24000, durationSeconds: 0.01,
+    });
+  });
+
   it.each([
     ['non-WAV bytes', () => Buffer.alloc(44)],
     ['truncated WAV', () => wav.subarray(0, -2)],
@@ -102,6 +119,19 @@ describe('Live Assistant Orpheus TTS', () => {
     ['missing data', () => riff(fmt, chunk('JUNK', samples))],
     ['empty data', () => riff(fmt, chunk('data', Buffer.alloc(0)))],
     ['incomplete PCM frames', () => riff(fmt, chunk('data', Buffer.from([1, 2, 3])))],
+    ['a placeholder only in the RIFF size', () => {
+      const audio = Buffer.from(wav);
+      audio.writeUInt32LE(0xffffffff, 4);
+      return audio;
+    }],
+    ['a placeholder only in the data size', () => {
+      const audio = streamedWav(fmt, data);
+      audio.writeUInt32LE(audio.length - 8, 4);
+      return audio;
+    }],
+    ['a placeholder in an ancillary chunk', () => streamedWav(fmt, chunk('JUNK', samples))],
+    ['empty streamed data', () => streamedWav(fmt, chunk('data', Buffer.alloc(0)))],
+    ['truncated streamed PCM frames', () => streamedWav(fmt, data).subarray(0, -1)],
     ['duplicate data', () => riff(fmt, data, data)],
     ['a partial chunk header after valid samples', () => riff(fmt, data, Buffer.from('JUNK'))],
     ['a missing RIFF pad byte after valid samples', () => riff(fmt, data, chunk('JUNK', Buffer.from([1])).subarray(0, -1))],

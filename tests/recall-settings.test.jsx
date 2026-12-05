@@ -4,6 +4,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRequire } from 'node:module';
 import Settings from '../renderer/components/Settings.jsx';
 import MeetingRecallSection from '../renderer/components/settings/MeetingRecallSection.jsx';
+import LiveAssistantSection from '../renderer/components/settings/LiveAssistantSection.jsx';
+import { LIVE_ASSISTANT_DEFAULTS, LIVE_ASSISTANT_VOICES } from '../renderer/lib/liveAssistantSettings.js';
+import { createProofPlayback } from '../renderer/lib/liveAssistantProofAudio.js';
 import { createRecallRecorder, createRecallPlayer } from '../renderer/lib/recallAudio.js';
 import { RECALL_DEFAULTS, RECALL_VOICES, RECALL_TTS_LANGUAGES, recallFormFromConfig, recallTestValues, validRecallShortcut } from '../renderer/lib/recallSettings.js';
 
@@ -16,6 +19,7 @@ vi.mock('../renderer/components/settings/providers/providerIcons.js', () => ({ p
 vi.mock('../renderer/components/NotionIcon.jsx', () => ({ default: () => null }));
 vi.mock('../renderer/components/GoogleCalendarIcon.jsx', () => ({ default: () => null }));
 vi.mock('../renderer/lib/recallAudio.js', () => ({ createRecallRecorder: vi.fn(), createRecallPlayer: vi.fn() }));
+vi.mock('../renderer/lib/liveAssistantProofAudio.js', async importOriginal => ({ ...await importOriginal(), createProofPlayback: vi.fn() }));
 vi.mock('react', async importOriginal => {
   const actual = await importOriginal();
   return { ...actual,
@@ -128,12 +132,35 @@ describe('actual Settings save/discard/navigation handlers', () => {
     const h = new Harness(Settings, { onSave }); harnesses.push(h); await h.settle();
     return { h, stored, onSave };
   }
-  it('inserts Recall immediately after Notes and retains mounted hidden panels', async () => {
+  it('inserts Live Assistant between Recall and Integrations while retaining the six old tabs in order', async () => {
     const { h } = await settings();
-    expect(h.named('SegmentedControl').props.options.map(tab => tab.value)).toEqual(['general', 'transcription', 'notes', 'recall', 'integrations', 'system']);
+    expect(h.named('SegmentedControl').props.options.map(tab => tab.value)).toEqual(['general', 'transcription', 'notes', 'recall', 'live-assistant', 'integrations', 'system']);
     expect(h.named('MeetingRecallSection').props.form).toMatchObject({ recallTtsVoice: 'Nalini', recallShortcut: '', recallMuted: false });
-    expect(h.nodes().filter(node => node.props.role === 'tabpanel')).toHaveLength(6);
+    expect(h.nodes().filter(node => node.props.role === 'tabpanel')).toHaveLength(7);
     expect(h.named('MeetingRecallSection').props.active).toBe(false);
+  });
+  it('restores the Live Assistant tab and uses the global guard, Discard and Save for its preferences', async () => {
+    localStorage.getItem.mockReturnValue('live-assistant');
+    const { h, stored, onSave } = await settings();
+    expect(h.named('SegmentedControl').props.value).toBe('live-assistant');
+    expect(h.nodes().filter(node => node.props.role === 'tabpanel' && !node.props.hidden).map(node => node.props.id)).toEqual(['settings-panel-live-assistant']);
+    const change = value => { h.named('LiveAssistantSection').props.onChange('liveAssistant', value); h.render(); };
+    const selected = { enabled: true, language: 'en', voice: 'troy' };
+    change(selected);
+    expect(h.named('LiveAssistantSection').props.savedEnabled).toBe(false);
+    expect(state.app.setNavGuard.mock.calls.at(-1)[0]).toBeTypeOf('function');
+    h.named('SaveBar').props.onDiscard(); h.render();
+    expect(h.named('LiveAssistantSection').props.preferences).toEqual(LIVE_ASSISTANT_DEFAULTS);
+    expect(onSave).not.toHaveBeenCalled();
+    change({ ...selected, voice: 'invalid' });
+    await h.named('SaveBar').props.onSave();
+    expect(onSave).not.toHaveBeenCalled();
+    change(selected);
+    await h.named('SaveBar').props.onSave(); h.render();
+    expect(stored.liveAssistant).toEqual(selected);
+    expect(h.named('LiveAssistantSection').props.savedEnabled).toBe(true);
+    h.named('LiveAssistantSection').props.onOpenNotes(); h.render();
+    expect(localStorage.setItem).toHaveBeenCalledWith('novameet.settingsTab', 'notes');
   });
   it('edits stay dirty with guarded navigation; discard restores all fields without saving', async () => {
     const { h, stored, onSave } = await settings();
@@ -183,6 +210,93 @@ describe('actual Settings save/discard/navigation handlers', () => {
     await h.named('SaveBar').props.onSave(); h.render();
     expect(h.named('SaveBar').props.dirty).toBe(true);
     expect(state.app.setNavGuard.mock.calls.at(-1)[0]).toBeTypeOf('function');
+  });
+});
+
+describe('Live Assistant settings test actions', () => {
+  const cable = { kind: 'audiooutput', label: 'CABLE Input (VB-Audio Virtual Cable)', deviceId: 'cable-1' };
+  function control(h, id) { return h.find(node => node.props.id === id && node.props.onChange); }
+  function report(h, value) { return h.find(node => node.props.role === 'status' && [].concat(node.props.children).join('').includes(value)); }
+  async function assistant({ enabled = true, savedEnabled = true, available = true, networkTestBlock = null } = {}) {
+    const live = { status: vi.fn(async () => ({ ok: true, value: { enabled: savedEnabled, available, groqKeyConfigured: true,
+      routedAvailable: false, networkTestBlock } })), start: vi.fn(), testOrpheus: vi.fn(), cancelTest: vi.fn(async () => ({ ok: true })) };
+    window.meetscribe.liveAssistant = live;
+    const mediaDevices = { enumerateDevices: vi.fn(async () => [cable, { ...cable, deviceId: 'default' }]), getDisplayMedia: vi.fn(), getUserMedia: vi.fn() };
+    vi.stubGlobal('navigator', { mediaDevices });
+    const playback = { select: vi.fn(async () => {}), play: vi.fn(async () => {}), dispose: vi.fn(), snapshot: () => ({ deviceId: 'cable-1' }) };
+    createProofPlayback.mockReturnValue(playback);
+    const h = new Harness(LiveAssistantSection, { preferences: { ...LIVE_ASSISTANT_DEFAULTS, enabled }, active: true, resetToken: 0,
+      onChange: vi.fn(), savedForm: true, savedEnabled });
+    harnesses.push(h);
+    await h.settle();
+    return { h, live, mediaDevices, playback };
+  }
+  it('uses exactly the English Orpheus transport voices', () => {
+    expect(LIVE_ASSISTANT_VOICES).toEqual(require('../electron/providers/speech/orpheus').VOICES);
+  });
+  it.each([{ enabled: false }, { savedEnabled: false }])('does no test or device work while the opt-in is off or unsaved', async options => {
+    const { h, live, mediaDevices } = await assistant(options);
+    for (const label of ['Find CABLE Input', 'Test Orpheus', 'Play test tones']) {
+      const button = h.text(label);
+      expect(button.props.disabled).toBe(true);
+      await button.props.onClick();
+    }
+    expect(live.start).not.toHaveBeenCalled();
+    expect(live.testOrpheus).not.toHaveBeenCalled();
+    expect(mediaDevices.enumerateDevices).not.toHaveBeenCalled();
+    expect(createProofPlayback).not.toHaveBeenCalled();
+  });
+  it('shows a static unavailable panel on an unsupported platform', async () => {
+    const { h, live } = await assistant({ available: false });
+    h.text('Setup is currently available on Windows x64. Live Assistant is unavailable here.');
+    expect(h.nodes().some(node => node.type === 'button' || node.type?.name === 'Switch')).toBe(false);
+    expect(live.testOrpheus).not.toHaveBeenCalled();
+  });
+  it('shows verified-capacity gating distinctly from a missing key', async () => {
+    const { h } = await assistant({ networkTestBlock: 'CAPACITY_UNVERIFIED' });
+    expect(h.text('Test Orpheus').props.disabled).toBe(true);
+    h.text('Requires verified Groq account capacity.');
+  });
+  it('separates synth, selected-device playback and explicit participant confirmation', async () => {
+    const { h, live, mediaDevices, playback } = await assistant();
+    live.testOrpheus.mockResolvedValue({ ok: true, value: { network: 'passed' } });
+    await h.text('Test Orpheus').props.onClick(); h.render();
+    report(h, 'Groq returned a valid Orpheus WAV');
+    report(h, 'Playback test · Not run');
+    expect(playback.play).not.toHaveBeenCalled();
+    await h.text('Find CABLE Input').props.onClick(); h.render();
+    expect(h.nodes().filter(node => node.type === 'option' && node.props.value === 'default')).toHaveLength(0);
+    control(h, 'live-assistant-sink').props.onChange({ target: { value: 'cable-1' } }); h.render();
+    expect(h.text('Play test tones').props.disabled).toBe(true);
+    control(h, 'live-assistant-consent').props.onChange(true); h.render();
+    await h.text('Play test tones').props.onClick(); h.render();
+    expect(playback.select).toHaveBeenCalledWith('cable-1');
+    expect(playback.play).toHaveBeenCalledWith(expect.any(Blob));
+    report(h, 'Three tones finished');
+    report(h, 'Remote confirmation · Not confirmed');
+    h.text('Participant heard tones').props.onClick(); h.render();
+    report(h, 'Participant reported hearing the tones.');
+    expect(mediaDevices.getDisplayMedia).not.toHaveBeenCalled();
+    expect(mediaDevices.getUserMedia).not.toHaveBeenCalled();
+  });
+  it.each(['leave', 'discard'])('cancels owned network and playback tests on %s and ignores late success', async reason => {
+    const { h, live, playback } = await assistant();
+    const network = deferred(), selecting = deferred();
+    live.testOrpheus.mockReturnValueOnce(network.promise);
+    playback.select.mockReturnValueOnce(selecting.promise);
+    const request = h.text('Test Orpheus').props.onClick(); h.render();
+    await h.text('Find CABLE Input').props.onClick(); h.render();
+    control(h, 'live-assistant-sink').props.onChange({ target: { value: 'cable-1' } }); h.render();
+    control(h, 'live-assistant-consent').props.onChange(true); h.render();
+    const tones = h.text('Play test tones').props.onClick(); h.render();
+    if (reason === 'leave') h.props.active = false; else h.props.resetToken++;
+    h.render();
+    expect(live.cancelTest).toHaveBeenCalledWith(live.testOrpheus.mock.calls[0][0]);
+    expect(playback.dispose).toHaveBeenCalledOnce();
+    network.resolve({ ok: true, value: { network: 'passed' } }); selecting.resolve();
+    await Promise.all([request, tones]); await h.settle();
+    expect(playback.play).not.toHaveBeenCalled();
+    report(h, 'Network test · Not run');
   });
 });
 

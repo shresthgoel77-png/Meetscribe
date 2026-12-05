@@ -97,6 +97,36 @@ contextBridge.exposeInMainWorld('meetscribe', {
     cancelTest: (request) => ipcRenderer.invoke('recall:cancel', request),
   },
 
+  liveAssistant: {
+    status: () => ipcRenderer.invoke('live-assistant:status'),
+    testOrpheus: (testId, voice) => ipcRenderer.invoke('live-assistant:test-orpheus', { testId, voice }),
+    cancelTest: (testId) => ipcRenderer.invoke('live-assistant:cancel-test', { testId }),
+    start: (mode) => ipcRenderer.invoke('live-assistant:start', { mode }),
+    pause: (sessionId) => ipcRenderer.invoke('live-assistant:pause', { sessionId }),
+    resume: (sessionId) => ipcRenderer.invoke('live-assistant:resume', { sessionId }),
+    stop: (sessionId) => ipcRenderer.invoke('live-assistant:stop', { sessionId }),
+    mute: (sessionId, muted) => ipcRenderer.invoke('live-assistant:mute', { sessionId, muted }),
+    inputLost: (sessionId, reason) => ipcRenderer.invoke('live-assistant:input-lost', { sessionId, reason }),
+    submitText: (sessionId, text) => {
+      if (typeof text !== 'string' || text.length > 2000) return Promise.resolve({ ok: false, code: 'INVALID_REQUEST' });
+      return ipcRenderer.invoke('live-assistant:submit-text', { sessionId, text });
+    },
+    submitAudio: (sessionId, audio) => {
+      if (!(audio instanceof ArrayBuffer || audio instanceof Uint8Array) ||
+          (audio instanceof Uint8Array && !(audio.buffer instanceof ArrayBuffer)) || audio.byteLength > 800044) {
+        return Promise.resolve({ ok: false, code: 'INVALID_AUDIO' });
+      }
+      return ipcRenderer.invoke('live-assistant:submit-audio', { sessionId, audio: new Uint8Array(audio instanceof ArrayBuffer ? audio.slice(0) : audio), mimeType: 'audio/wav' });
+    },
+    speak: (sessionId, turnId) => ipcRenderer.invoke('live-assistant:speak', { sessionId, turnId }),
+    onEvent: (callback) => {
+      if (typeof callback !== 'function') throw new TypeError('A callback is required.');
+      const listener = (_event, payload) => callback(payload);
+      ipcRenderer.on('live-assistant:event', listener);
+      return () => ipcRenderer.removeListener('live-assistant:event', listener);
+    },
+  },
+
   // Recording
   recording: {
     start: (sessionId) => ipcRenderer.invoke('recording:start', sessionId),

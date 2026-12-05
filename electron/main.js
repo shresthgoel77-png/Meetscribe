@@ -5,6 +5,12 @@ if (process.argv.includes('--smoke')) {
   return;
 }
 
+// Disposable Stage 03 proof, before config/DB, single-instance lock or product services.
+if (process.argv.includes('--live-assistant-audio-proof')) {
+  require('./live-assistant/proof-harness').run();
+  return;
+}
+
 const { app, BrowserWindow, ipcMain, Tray, Menu, nativeImage, shell, protocol, desktopCapturer, dialog, nativeTheme, Notification, globalShortcut, screen } = require('electron');
 const path = require('path');
 const fs = require('fs');
@@ -20,7 +26,8 @@ if (!app.requestSingleInstanceLock()) {
   return;
 }
 
-const { getConfig, setConfig, setMultipleConfig, validateRecallShortcut } = require('./utils/config');
+const { pathToFileURL } = require('node:url');
+const { getConfig, setConfig, setMultipleConfig, validateRecallShortcut, store } = require('./utils/config');
 const logger = require('./utils/logger');
 const { startWebSocketServer, stopWebSocketServer, broadcastToExtension } = require('./websocket-server');
 const { startRecording, stopRecording, listAudioDevices, probeAudioDevice, convertWebmToWav, convertFileToWav, getMediaDurationSeconds } = require('./audio/recorder');
@@ -37,6 +44,7 @@ const db = require('./db/sessions');
 const meetingDetector = require('./detection/meeting-detector');
 const { showOverlay, hideOverlay, overlayClosed, destroyOverlay, resizeOverlay, moveOverlay, setOverlayTheme, getOverlayWindow } = require('./overlay/overlay-window');
 const { registerRecallIpc } = require('./services/recall-ipc');
+const { registerLiveAssistantIpc } = require('./live-assistant/ipc');
 const { createRecallWindowController } = require('./overlay/recall-window');
 const { createRecallShortcutController } = require('./services/recall-shortcut');
 const { getPermissionStatus, requestPermission, openPermissionSettings } = require('./services/permissions');
@@ -180,6 +188,8 @@ let isRecording = false;
 let recallIpc = null;
 let recallWindowController = null;
 let recallShortcuts = null;
+let liveAssistantIpc = null;
+let unsubscribeLiveAssistant = null;
 
 function sendToRenderer(channel, ...args) {
   try {
@@ -273,10 +283,12 @@ function createMainWindow() {
     });
   }
 
+  const packagedRendererUrl = pathToFileURL(path.join(__dirname, '../dist/renderer/index.html')).href;
   const rendererUrl = isDev
     ? 'http://localhost:5173'
-    : `file://${path.join(__dirname, '../dist/renderer/index.html')}`;
+    : packagedRendererUrl;
 
+  liveAssistantIpc?.attachMainWindow(mainWindow, app.isPackaged ? packagedRendererUrl : rendererUrl);
   mainWindow.loadURL(rendererUrl);
   mainWindow.setTitle('MeetScribe');
   mainWindow.on('page-title-updated', (e) => e.preventDefault());
@@ -991,6 +1003,7 @@ function handleMeetingDetected(meeting) {
 
 // Never stops on its own: while recording, ask; while only prompting, withdraw the prompt.
 function handleMeetingEnded(meeting) {
+  liveAssistantIpc?.meetingEnded(meeting.key);
   if (isRecording) {
     setOverlay({ ...overlayState, mode: 'ended' });
   } else if (overlayState.mode === 'prompt' && overlayState.meeting?.key === meeting.key) {
@@ -1789,6 +1802,21 @@ app.whenReady().then(async () => {
   await db.initialize();
   db.markStaleRecordingSessionsAsError();
   registerIpcHandlers();
+  liveAssistantIpc = registerLiveAssistantIpc({
+    ipcMain,
+    getMainWindow: () => mainWindow,
+    isAvailable: () => process.platform === 'win32' && process.arch === 'x64',
+    getEnabled: () => store.get('liveAssistant')?.enabled === true,
+    getGroqKeyConfigured: () => Boolean(store.get('groqApiKey')?.trim()),
+    getMeetingKey: () => meetingDetector.activeMeeting()?.key ?? null,
+    // Stage 03 has no verified live route, and no account grant has been established.
+    providers: {
+      synthesize: ({ text, voice = store.get('liveAssistant')?.voice, signal }) => require('./providers/speech/orpheus').synthesize({
+        text, voice, signal, config: { groqApiKey: store.get('groqApiKey') },
+      }),
+    },
+  });
+  unsubscribeLiveAssistant = store.onDidChange('liveAssistant', liveAssistantIpc.refresh);
   recallWindowController = createRecallWindowController({ BrowserWindow, screen,
     getTheme: () => resolveEffectiveTheme(getConfig().theme || 'light'),
     getAnchorWindow: () => {
@@ -1969,6 +1997,8 @@ app.on('window-all-closed', () => {
 
 app.on('before-quit', () => {
   app.isQuitting = true;
+  unsubscribeLiveAssistant?.();
+  liveAssistantIpc?.dispose();
   recallShortcuts?.dispose();
   recallWindowController?.dispose();
   recallIpc?.dispose();

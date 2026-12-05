@@ -4,6 +4,7 @@ const MODEL = 'canopylabs/orpheus-v1-english';
 const DEFAULT_VOICE = 'hannah';
 const VOICES = Object.freeze(['autumn', 'diana', 'hannah', 'austin', 'daniel', 'troy']);
 const LIMITS = Object.freeze({ textCharacters: 200, audioBytes: 4 * 1024 * 1024, timeoutMs: 30000 });
+const STREAMED_WAV_SIZE = 0xffffffff;
 const WAV_TYPES = new Set(['audio/wav', 'audio/wave', 'audio/x-wav', 'audio/vnd.wave', 'application/octet-stream']);
 
 const MESSAGES = {
@@ -98,18 +99,25 @@ async function readAudio(response, signal) {
   }
 }
 
-function inspectWav(bytes) {
+function validateAndFinalizeWav(bytes) {
   if (bytes.length < 44 || bytes.toString('latin1', 0, 4) !== 'RIFF' ||
-      bytes.toString('latin1', 8, 12) !== 'WAVE' || bytes.readUInt32LE(4) !== bytes.length - 8) fail('INVALID_RESPONSE');
+      bytes.toString('latin1', 8, 12) !== 'WAVE') fail('INVALID_RESPONSE');
+  const riffSize = bytes.readUInt32LE(4);
+  const streamed = riffSize === STREAMED_WAV_SIZE;
+  if (!streamed && riffSize !== bytes.length - 8) fail('INVALID_RESPONSE');
 
   let format;
   let dataBytes;
+  let dataSizeOffset;
   let offset = 12;
   while (offset < bytes.length) {
     const start = offset + 8;
     if (start > bytes.length) fail('INVALID_RESPONSE');
     const id = bytes.toString('latin1', offset, offset + 4);
-    const size = bytes.readUInt32LE(offset + 4);
+    const declaredSize = bytes.readUInt32LE(offset + 4);
+    // Groq can send paired unknown sizes. Only a final data chunk uses the rest of the body.
+    const streamedData = streamed && id === 'data' && declaredSize === STREAMED_WAV_SIZE;
+    const size = streamedData ? bytes.length - start : declaredSize;
     offset = start + size + (size % 2);
     if (offset > bytes.length) fail('INVALID_RESPONSE');
 
@@ -124,11 +132,17 @@ function inspectWav(bytes) {
           frameBytes !== channels * 2 || byteRate !== sampleRate * frameBytes) fail('INVALID_RESPONSE');
       format = { sampleRate, byteRate, frameBytes };
     } else if (id === 'data') {
-      if (!format || dataBytes !== undefined || !size || size % format.frameBytes) fail('INVALID_RESPONSE');
+      if (!format || dataBytes !== undefined || (streamed && !streamedData) ||
+          !size || size % format.frameBytes) fail('INVALID_RESPONSE');
       dataBytes = size;
+      dataSizeOffset = start - 4;
     }
   }
   if (!dataBytes) fail('INVALID_RESPONSE');
+  if (streamed) {
+    bytes.writeUInt32LE(bytes.length - 8, 4);
+    bytes.writeUInt32LE(dataBytes, dataSizeOffset);
+  }
   return { sampleRate: format.sampleRate, durationSeconds: dataBytes / format.byteRate };
 }
 
@@ -174,7 +188,7 @@ async function synthesize({ text, voice = DEFAULT_VOICE, config, signal } = {}, 
     }
 
     const bytes = await readAudio(response, controller.signal);
-    const wav = inspectWav(bytes);
+    const wav = validateAndFinalizeWav(bytes);
     return { audio: Uint8Array.from(bytes), mimeType: 'audio/wav', ...wav };
   }
 

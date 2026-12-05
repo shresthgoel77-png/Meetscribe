@@ -1,0 +1,324 @@
+import { EventEmitter } from 'node:events';
+import { createRequire } from 'node:module';
+import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+const require = createRequire(import.meta.url);
+const { registerLiveAssistantIpc } = require('../electron/live-assistant/ipc');
+const { LIMITS } = require('../electron/live-assistant/controller');
+const URL = 'file:///C:/Program%20Files/MeetScribe/resources/app.asar/dist/renderer/index.html';
+const STALE = 'd4ba45c8-d148-4283-894f-16f538f3c462';
+const limits = { sttRequests: 12, sttAudioMs: 120000, sttBilledMs: 180000, llmRequests: 20, llmTokens: 12000, ttsRequests: 12, ttsCharacters: 1800 };
+const makeFrame = url => ({ url, parent: null, detached: false, send: vi.fn() });
+const settle = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
+const registrations = [];
+
+function windowFixture(url = URL) {
+  const contents = Object.assign(new EventEmitter(), { mainFrame: makeFrame(url), session: {}, isDestroyed: () => false });
+  return Object.assign(new EventEmitter(), { webContents: contents, isDestroyed: () => false });
+}
+
+function fixture({ url = URL, enabled = true, available = true, routeVerified = false, grantLimits = limits, groqKeyConfigured = false } = {}) {
+  const handlers = new Map();
+  const ipcMain = { handle: (channel, fn) => handlers.set(channel, fn), removeHandler: channel => handlers.delete(channel) };
+  const windows = { active: windowFixture(url) };
+  const routeSignal = new AbortController();
+  const route = { signal: routeSignal.signal, play: vi.fn(async () => {}), stopPlayback: vi.fn() };
+  const policy = { enabled, available, grant: grantLimits ? { expiresAt: Date.now() + 3600000, limits: grantLimits } : null };
+  const providers = {
+    transcribe: vi.fn(async () => 'Remote speech sample'),
+    prepareAnswer: vi.fn(text => ({ systemPrompt: 'Answer with the supplied evidence.', userPrompt: text, accept: () => ({ speechText: 'Verified draft.' }) })),
+    generate: vi.fn(async () => 'provider secret response fixture'),
+    synthesize: vi.fn(async () => ({ audio: Uint8Array.of(1, 2, 3), privateProviderField: 'fixture' })),
+  };
+  const options = { ipcMain, getMainWindow: () => windows.active, getEnabled: () => policy.enabled, isAvailable: () => policy.available,
+    getGroqKeyConfigured: () => groqKeyConfigured,
+    getVerifiedRoute: vi.fn(() => routeVerified ? route : null), getMeetingKey: () => 'matched-call', getAccountGrant: () => policy.grant, providers };
+  const registration = registerLiveAssistantIpc(options);
+  registrations.push(registration);
+  function attach(win = windows.active) { registration.attachMainWindow(win, url); win.webContents.emit('did-finish-load'); }
+  attach();
+  const event = () => ({ sender: windows.active.webContents, senderFrame: windows.active.webContents.mainFrame });
+  const call = (name, body, sender = event()) => handlers.get(`live-assistant:${name}`)(sender, body);
+  const start = (mode = 'text-only') => {
+    const reply = call('start', { mode });
+    expect(reply.ok).toBe(true);
+    return reply.value.sessionId;
+  };
+  return { call, start, event, registration, providers, policy, route, routeSignal, windows, attach, options, handlers,
+    events: () => event().senderFrame.send.mock.calls.map(([, payload]) => payload) };
+}
+afterEach(() => { for (const registration of registrations.splice(0)) registration.dispose(); vi.useRealTimers(); });
+
+function wav(ms = 100, rate = 16000) {
+  const dataBytes = ms * rate / 1000 * 2;
+  const buffer = Buffer.alloc(44 + dataBytes);
+  buffer.write('RIFF'); buffer.writeUInt32LE(buffer.length - 8, 4); buffer.write('WAVEfmt ', 8);
+  buffer.writeUInt32LE(16, 16); buffer.writeUInt16LE(1, 20); buffer.writeUInt16LE(1, 22);
+  buffer.writeUInt32LE(rate, 24); buffer.writeUInt32LE(rate * 2, 28); buffer.writeUInt16LE(2, 32); buffer.writeUInt16LE(16, 34);
+  buffer.write('data', 36); buffer.writeUInt32LE(dataBytes, 40); buffer.writeInt16LE(200, 44);
+  return buffer;
+}
+
+describe('Live Assistant IPC ownership and gating', () => {
+  it.each(['disabled', 'unavailable'])('rejects %s work before route lookup or provider calls', gate => {
+    const env = fixture({ enabled: gate !== 'disabled', available: gate !== 'unavailable', routeVerified: true });
+    expect(env.call('status').value.session).toBeNull();
+    expect(env.call('start', { mode: 'routed' })).toEqual({ ok: false, code: gate.toUpperCase() });
+    expect(env.call('submit-text', { sessionId: STALE, text: 'hello' }).code).toBe(gate.toUpperCase());
+    expect(env.options.getVerifiedRoute).not.toHaveBeenCalled();
+    expect(Object.values(env.providers).every(mock => !mock.mock.calls.length)).toBe(true);
+    expect(env.events()).toEqual([]);
+  });
+  it.each([URL, 'http://localhost:5173/'])('accepts only the current top frame and exact location %s', url => {
+    const env = fixture({ url });
+    const event = env.event();
+    for (const bad of [{ ...event, sender: windowFixture(url).webContents }, { ...event, senderFrame: makeFrame(url) }]) {
+      expect(env.call('status', undefined, bad).code).toBe('FORBIDDEN');
+    }
+    for (const bad of [`${url}?fake=1`, `${url}#fragment`, url.replace('index.html', 'recall.html').replace('localhost', '127.0.0.1')]) {
+      event.senderFrame.url = bad;
+      expect(env.call('start', { mode: 'text-only' }).code).toBe('FORBIDDEN');
+    }
+    event.senderFrame.url = url;
+    event.senderFrame.detached = true;
+    expect(env.call('status').code).toBe('FORBIDDEN');
+    event.senderFrame.detached = false;
+    event.senderFrame.parent = {};
+    expect(env.call('status').code).toBe('FORBIDDEN');
+    event.senderFrame.parent = null;
+    const partition = event.sender.session;
+    event.sender.session = {};
+    expect(env.call('status').code).toBe('FORBIDDEN');
+    event.sender.session = partition;
+    expect(env.call('status').ok).toBe(true);
+  });
+  it('requires a main-owned route or explicit text-only mode and binds opaque IDs to the session', () => {
+    const env = fixture();
+    expect(env.call('start', { mode: 'routed', routeVerified: true }).code).toBe('INVALID_REQUEST');
+    expect(env.call('start', { mode: 'routed' }).code).toBe('ROUTE_UNVERIFIED');
+    expect(env.call('start', {}).code).toBe('INVALID_REQUEST');
+    const id = env.start();
+    expect(env.call('start', { mode: 'text-only' }).code).toBe('BUSY');
+    expect(env.call('pause', { sessionId: STALE }).code).toBe('STALE_SESSION');
+    expect(env.call('mute', { sessionId: id, muted: 'false' }).code).toBe('INVALID_REQUEST');
+    expect(env.call('submit-text', { sessionId: id, text: 'é'.repeat(1001) }).code).toBe('INVALID_REQUEST');
+    expect(env.call('submit-audio', { sessionId: id, mimeType: 'audio/wav', audio: wav() }).code).toBe('ROUTE_UNVERIFIED');
+    expect(env.call('speak', { sessionId: id, turnId: STALE }).code).toBe('SPEECH_UNAVAILABLE');
+    expect(env.call('stop', { sessionId: id }).ok).toBe(true);
+    expect(env.call('pause', { sessionId: id }).code).toBe('STALE_SESSION');
+    expect(env.start()).not.toBe(id);
+  });
+  it('isolates navigation, reload and replaced windows from old owners', () => {
+    const env = fixture();
+    const id = env.start();
+    const old = env.event();
+    old.sender.emit('did-start-navigation', { isMainFrame: false });
+    old.sender.emit('did-start-navigation', { isMainFrame: true, isSameDocument: true });
+    expect(env.call('status').value.session.sessionId).toBe(id);
+    old.sender.emit('did-start-navigation', { isMainFrame: true, isSameDocument: false });
+    expect(env.call('start', { mode: 'text-only' }, old).code).toBe('FORBIDDEN');
+    old.sender.mainFrame = makeFrame(URL);
+    old.sender.emit('did-finish-load');
+    expect(env.call('status', undefined, old).code).toBe('FORBIDDEN');
+    expect(env.call('status').value.session).toBeNull();
+    env.start();
+    env.windows.active = windowFixture(); env.attach();
+    expect(old.sender.listenerCount('did-start-navigation')).toBe(0);
+    expect(env.call('status').value.session).toBeNull();
+    expect(env.call('status', undefined, old).code).toBe('FORBIDDEN');
+  });
+  it('posts only bounded owner events and removes handlers and listeners on dispose', async () => {
+    const env = fixture();
+    expect(registerLiveAssistantIpc(env.options)).toBe(env.registration);
+    const id = env.start();
+    env.call('submit-text', { sessionId: id, text: 'private question fixture' });
+    await settle();
+    expect(env.events()).toEqual(expect.arrayContaining([expect.objectContaining({ type: 'turn-ended', reason: 'COMPLETED', sessionId: id })]));
+    expect(JSON.stringify(env.events())).not.toMatch(/private question|secret response|matched-call|audio/);
+    env.registration.dispose(); env.registration.dispose();
+    expect(env.handlers.size).toBe(0);
+    expect(env.event().sender.listenerCount('did-finish-load')).toBe(0);
+  });
+});
+
+describe('Live Assistant turns, cancellation and budgets', () => {
+  it('validates and copies bounded PCM before STT, charging billed and actual duration', async () => {
+    const env = fixture({ routeVerified: true, grantLimits: { ...limits, sttBilledMs: 10000 } });
+    const sessionId = env.start('routed');
+    const submit = (audio, mimeType = 'audio/wav') => env.call('submit-audio', { sessionId, audio, mimeType });
+    for (const bad of [wav().subarray(0, -1), wav(100, 8000), new Uint8Array(800045), new DataView(new ArrayBuffer(44)), new Uint8Array(new SharedArrayBuffer(44))]) {
+      expect(submit(bad).code).toBe('INVALID_AUDIO');
+    }
+    expect(submit(wav(), 'audio/webm').code).toBe('INVALID_AUDIO');
+    const audio = wav();
+    const surrounding = Buffer.concat([Buffer.alloc(8), audio, Buffer.alloc(8)]);
+    expect(submit(surrounding.subarray(8, -8)).ok).toBe(true);
+    surrounding.fill(0);
+    expect(env.providers.transcribe.mock.calls[0][0].audio).toEqual(audio);
+    await settle();
+    expect(submit(audio.buffer.slice(audio.byteOffset, audio.byteOffset + audio.byteLength)).ok).toBe(true);
+    await settle();
+    expect(env.providers.transcribe).toHaveBeenCalledOnce();
+    expect(env.call('status').value.session.state).toBe('paused');
+    expect(env.call('resume', { sessionId }).code).toBe('BUDGET_EXHAUSTED');
+  });
+  it.each(['missing', 'expired', 'tokens', 'requests'])('pauses before any remote dispatch on %s account budget', mode => {
+    const env = fixture({ grantLimits: mode === 'missing' ? null : {
+      ...limits, ...(mode === 'tokens' ? { llmTokens: 256 } : {}), ...(mode === 'requests' ? { llmRequests: 0 } : {}),
+    } });
+    if (mode === 'expired') env.policy.grant.expiresAt = Date.now() - 1;
+    const sessionId = env.start();
+    env.call('submit-text', { sessionId, text: 'question' });
+    expect(env.providers.generate).not.toHaveBeenCalled();
+    expect(env.events().at(-1)).toMatchObject({ type: 'paused', reason: ['missing', 'expired'].includes(mode) ? 'CAPACITY_UNVERIFIED' : 'BUDGET_EXHAUSTED' });
+  });
+  it('retains reserved request budgets after stopping and starting another session', async () => {
+    const env = fixture({ grantLimits: { ...limits, llmRequests: 1 } });
+    const first = env.start(); env.call('submit-text', { sessionId: first, text: 'one' });
+    await settle(); env.call('stop', { sessionId: first });
+    const second = env.start(); env.call('submit-text', { sessionId: second, text: 'two' });
+    expect(env.providers.generate).toHaveBeenCalledOnce();
+    expect(env.events().at(-1)).toMatchObject({ reason: 'BUDGET_EXHAUSTED' });
+  });
+  it.each(['pause', 'stop', 'permission', 'device', 'input', 'route', 'navigation', 'in-page navigation', 'crash', 'destroy', 'close', 'quit', 'call', 'disable', 'turn-timeout', 'session-timeout'])('aborts on %s and discards a late provider result', async cause => {
+    vi.useFakeTimers();
+    const env = fixture({ routeVerified: true });
+    let finish;
+    env.providers.transcribe.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    const sessionId = env.start('routed');
+    const turn = env.call('submit-audio', { sessionId, audio: wav(), mimeType: 'audio/wav' });
+    const signal = env.providers.transcribe.mock.calls[0][0].signal;
+    expect(env.call('submit-text', { sessionId, text: 'concurrent' }).code).toBe('BUSY');
+    const { sender } = env.event();
+    if (cause === 'pause' || cause === 'stop') env.call(cause, { sessionId });
+    if (['permission', 'device', 'input'].includes(cause)) env.call('input-lost', { sessionId, reason: { permission: 'PERMISSION_LOST', device: 'DEVICE_LOST', input: 'INPUT_ENDED' }[cause] });
+    if (cause === 'route') env.routeSignal.abort();
+    if (cause === 'navigation') sender.emit('did-start-navigation', { isMainFrame: true });
+    if (cause === 'in-page navigation') sender.emit('did-navigate-in-page', { isMainFrame: true, url: `${URL}#other` });
+    if (cause === 'crash') sender.emit('render-process-gone');
+    if (cause === 'destroy') sender.emit('destroyed');
+    if (cause === 'close') env.windows.active.emit('closed');
+    if (cause === 'quit') env.registration.dispose();
+    if (cause === 'call') {
+      env.registration.meetingEnded('other-call'); expect(signal.aborted).toBe(false);
+      env.registration.meetingEnded('matched-call');
+    }
+    if (cause === 'disable') { env.policy.enabled = false; env.registration.refresh(); }
+    if (cause === 'turn-timeout') await vi.advanceTimersByTimeAsync(LIMITS.turnMs);
+    if (cause === 'session-timeout') {
+      vi.setSystemTime(turn.value.expiresAt + LIMITS.sessionMs);
+      env.registration.refresh();
+    }
+    expect(signal.aborted).toBe(true);
+    if (cause === 'pause') expect(env.call('resume', { sessionId }).code).toBe('BUSY');
+    const count = env.events().length;
+    finish('late transcription'); await settle();
+    expect(env.providers.generate).not.toHaveBeenCalled();
+    expect(env.events()).toHaveLength(count);
+  });
+  it('honors provider Retry-After across stopped sessions even if 429 arrives after abort', async () => {
+    vi.useFakeTimers();
+    const env = fixture(); let reject;
+    env.providers.generate.mockImplementation(() => new Promise((_, no) => { reject = no; }));
+    const sessionId = env.start();
+    env.call('submit-text', { sessionId, text: 'question' }); env.call('stop', { sessionId });
+    reject(Object.assign(new Error('provider credential fixture'), { status: 429, retryAfterMs: 90000 }));
+    await settle();
+    expect(env.call('status').value.retryAt).toBe(Date.now() + 90000);
+    expect(env.call('start', { mode: 'text-only' }).code).toBe('RATE_LIMITED');
+    await vi.advanceTimersByTimeAsync(89999);
+    expect(env.call('start', { mode: 'text-only' }).code).toBe('RATE_LIMITED');
+    await vi.advanceTimersByTimeAsync(1);
+    env.start(); expect(env.providers.generate).toHaveBeenCalledOnce();
+    expect(JSON.stringify(env.events())).not.toContain('credential');
+  });
+  it('charges TTS text before synthesis and preserves the last safe state when the reservation fails', async () => {
+    const env = fixture({ routeVerified: true, grantLimits: { ...limits, ttsCharacters: 2 } });
+    const sessionId = env.start('routed'); env.call('mute', { sessionId, muted: false });
+    const answer = env.call('submit-text', { sessionId, text: 'question' }); await settle();
+    expect(env.call('speak', { sessionId, turnId: answer.value.turnId }).ok).toBe(true);
+    expect(env.providers.synthesize).not.toHaveBeenCalled();
+    expect(env.events().at(-1)).toMatchObject({ type: 'paused', reason: 'BUDGET_EXHAUSTED' });
+  });
+  it.each(['queued', 'synthesizing', 'playing'])('mutes %s speech immediately and accepts no stale Speak after unmute', async phase => {
+    const env = fixture({ routeVerified: true });
+    const sessionId = env.start('routed'); env.call('mute', { sessionId, muted: false });
+    let complete;
+    if (phase === 'synthesizing') env.providers.synthesize.mockImplementation(() => new Promise(resolve => { complete = resolve; }));
+    if (phase === 'playing') env.route.play.mockImplementation(() => new Promise(resolve => { complete = resolve; }));
+    const answer = env.call('submit-text', { sessionId, text: 'question' }); await settle();
+    const request = { sessionId, turnId: answer.value.turnId };
+    expect(env.providers.synthesize).not.toHaveBeenCalled();
+    if (phase !== 'queued') { env.call('speak', request); await settle(); }
+    env.call('mute', { sessionId, muted: true });
+    expect(env.call('status').value.session).toMatchObject({ muted: true, speakableTurnId: null, activeTurnId: null });
+    if (phase === 'synthesizing') expect(env.providers.synthesize.mock.calls[0][0].signal.aborted).toBe(true);
+    if (phase === 'playing') {
+      expect(env.route.play.mock.calls[0][1].signal.aborted).toBe(true);
+      expect(env.route.stopPlayback).toHaveBeenCalledOnce();
+    }
+    complete?.({ audio: Uint8Array.of(5) }); await settle();
+    expect(env.route.play).toHaveBeenCalledTimes(phase === 'playing' ? 1 : 0);
+    env.call('mute', { sessionId, muted: false });
+    expect(env.call('speak', request).code).toBe('STALE_TURN');
+  });
+});
+
+describe('Live Assistant Orpheus settings test', () => {
+  it.each(['disabled', 'key', 'capacity', 'unavailable'])('blocks %s network tests in main', async gate => {
+    const env = fixture({ enabled: gate !== 'disabled', available: gate !== 'unavailable', groqKeyConfigured: gate !== 'key',
+      grantLimits: gate === 'capacity' ? null : limits });
+    const code = { disabled: 'DISABLED', key: 'GROQ_KEY_REQUIRED', capacity: 'CAPACITY_UNVERIFIED', unavailable: 'UNAVAILABLE' }[gate];
+    expect(env.call('status').value.networkTestBlock).toBe(code);
+    expect(await env.call('test-orpheus', { testId: STALE, voice: 'hannah' })).toEqual({ ok: false, code });
+    expect(env.providers.synthesize).not.toHaveBeenCalled();
+  });
+  it('requires the trusted owner and a supported voice and returns only network metadata', async () => {
+    const env = fixture({ groqKeyConfigured: true, grantLimits: { ...limits, ttsRequests: 1 } });
+    const request = { testId: STALE, voice: 'troy' };
+    expect(env.call('test-orpheus', request, { ...env.event(), senderFrame: makeFrame(URL) }).code).toBe('FORBIDDEN');
+    expect(env.call('test-orpheus', { ...request, voice: 'unknown' }).code).toBe('INVALID_REQUEST');
+    expect(env.call('test-orpheus', { ...request, key: 'forbidden' }).code).toBe('INVALID_REQUEST');
+    expect(await env.call('test-orpheus', request)).toEqual({ ok: true, value: { network: 'passed' } });
+    expect(env.providers.synthesize).toHaveBeenCalledWith({ text: 'This is a MeetScribe speech test.', voice: 'troy', signal: expect.any(AbortSignal) });
+    expect(await env.call('test-orpheus', request)).toEqual({ ok: false, code: 'BUDGET_EXHAUSTED' });
+    expect(env.route.play).not.toHaveBeenCalled();
+  });
+  it.each(['cancel', 'navigate', 'disable'])('aborts on %s and holds the dispatch slot through a late response', async cause => {
+    const env = fixture({ groqKeyConfigured: true });
+    let settleRequest;
+    env.providers.synthesize.mockReturnValueOnce(new Promise(resolve => { settleRequest = resolve; }));
+    const request = { testId: STALE, voice: 'hannah' };
+    const result = env.call('test-orpheus', request);
+    expect(env.call('start', { mode: 'text-only' }).code).toBe('BUSY');
+    if (cause === 'cancel') env.call('cancel-test', { testId: STALE });
+    if (cause === 'navigate') env.event().sender.emit('did-start-navigation', { isMainFrame: true });
+    if (cause === 'disable') { env.policy.enabled = false; env.registration.refresh(); }
+    expect(await result).toEqual({ ok: false, code: 'CANCELLED' });
+    expect(env.providers.synthesize.mock.calls[0][0].signal.aborted).toBe(true);
+    settleRequest({ audio: Uint8Array.of(1) }); await settle();
+    expect(env.route.play).not.toHaveBeenCalled();
+  });
+});
+
+it('exposes only named preload operations and strips the Electron event', () => {
+  let bridge;
+  const ipcRenderer = new EventEmitter();
+  ipcRenderer.invoke = vi.fn(async () => false);
+  const window = { addEventListener() {} };
+  runInNewContext(readFileSync('electron/preload.js', 'utf8'), {
+    require: () => ({ ipcRenderer, contextBridge: { exposeInMainWorld(_name, value) { bridge = value; } } }),
+    process: { argv: [] }, window, document: { documentElement: null, addEventListener() {} },
+  });
+  const observer = vi.fn();
+  const unsubscribe = bridge.liveAssistant.onEvent(observer);
+  const data = { type: 'started', sessionId: STALE };
+  ipcRenderer.emit('live-assistant:event', { sender: 'private Electron event' }, data);
+  expect(observer).toHaveBeenCalledWith(data);
+  unsubscribe(); expect(ipcRenderer.listenerCount('live-assistant:event')).toBe(0);
+  bridge.liveAssistant.start('text-only');
+  expect(ipcRenderer.invoke).toHaveBeenCalledWith('live-assistant:start', { mode: 'text-only' });
+  expect(Object.keys(bridge.liveAssistant).sort()).toEqual(['cancelTest', 'inputLost', 'mute', 'onEvent', 'pause', 'resume', 'speak', 'start', 'status', 'stop', 'submitAudio', 'submitText', 'testOrpheus']);
+});

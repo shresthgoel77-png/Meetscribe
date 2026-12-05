@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; media-src 'self' blob:; connect-src 'none'; object-src 'none'; base-uri 'none'; frame-src 'none'" />
+    <title>MeetScribe Stage 03 audio proof</title>
+  </head>
+  <body>
+    <main>
+      <h1>Windows call audio proof</h1>
+      <div class="proof-controls">
+        <button id="stop">Stop all proof audio</button>
+        <p id="status" role="status" aria-live="polite">Idle. No capture or playback.</p>
+      </div>
+      <p>Test probes only. Live Assistant speech stays disabled, including after this checklist is completed.</p>
+      <details><summary>OS and build metadata</summary><pre id="build">Loading build metadata…</pre></details>
+      <p>This captures <strong>all system playback</strong>, including other apps. Meeting-only input has not been established. Close unrelated audio. No physical microphone is requested or substituted. Capture expires after two minutes.</p>
+      <p>Select <strong>CABLE Output</strong> as the Google Meet microphone and your <strong>physical headphones</strong> as the meeting speakers. This replaces your physical mic in Meet. Keep Windows defaults unchanged. Restore your physical mic after the test.</p>
+      <label><input id="consent" type="checkbox" /> Both participants permit this audio test and normal recording.</label>
+      <label><input id="scope" type="checkbox" /> I understand and explicitly start all-system capture for this test.</label>
+      <button id="start">Start capture proof</button>
+      <label>Inbound level <meter id="level" min="0" max="0.1" value="0"></meter> <output id="rms">0</output></label>
+      <h2>Verify the selected devices</h2>
+      <p>Choose devices and confirm the needed checkboxes first, then Start capture and verify each sink. Changing a selection or consent stops proof audio and requires a fresh Start and verification.</p>
+      <button id="refresh">Refresh device list</button>
+      <label>CABLE Input output <select id="cable"><option value="">Choose an explicit device</option></select></label>
+      <button id="verify">Verify CABLE Input sink</button>
+      <label>Physical headphones for sample audition <select id="headphones"><option value="">Choose an explicit device</option></select></label>
+      <label><input id="physical" type="checkbox" /> This selected output is my physical headphones.</label>
+      <button id="verify-headphones">Verify headphones sink</button>
+      <p id="route">No verified output. Device changes disarm all proof audio.</p>
+      <h2>Explicit test probes</h2>
+      <p>Remote-only: ask the second participant to say a short agreed phrase while you stay silent, sample five seconds and audition on headphones. Physical-mic-only rejection: remote stays silent while you speak into the physical mic; take another sample and confirm it contains no local speech. Meters alone do not prove either result.</p>
+      <button id="sample">Capture five-second input sample</button>
+      <button id="audition">Audition sample on verified headphones</button>
+      <button id="known">Send known WAV to verified CABLE Input</button>
+      <p>The known WAV plays three rising tones (440, 660, 880 Hz). Ask the participant to confirm all three. Local completion does not prove remote audibility.</p>
+      <label><input id="capacity" type="checkbox" /> I verified free capacity or existing Groq credits and authorize one fixed Orpheus request using my saved Groq key.</label>
+      <button id="orpheus">Generate and send one Orpheus WAV</button>
+      <p>No retries or paid fallback. The key stays in main. The fixed English test sentence and WAV metadata appear in the evidence; credentials, clips and transcripts are never exported.</p>
+      <h2>Human evidence</h2>
+      <p>Record observations after each check. Leave unrun checks as NOT TESTED. Stop or any route change invalidates earlier route evidence for activation; nothing here enables production speech.</p>
+      <label>Google Meet browser/client and version <input id="client" type="text" maxlength="160" /></label>
+      <label>Participant confirmation (alias and confirmation; omit private call links) <input id="participant" type="text" maxlength="240" /></label>
+      <label>Original physical microphone to restore <input id="original-mic" type="text" maxlength="160" /></label>
+      <label>Meet microphone selected <input id="meet-mic" type="text" maxlength="160" placeholder="CABLE Output (VB-Audio Virtual Cable)" /></label>
+      <label>Meet speakers selected <input id="meet-speakers" type="text" maxlength="160" /></label>
+      <label>Normal recording session/reference and continuity observations <input id="recording" type="text" maxlength="400" /></label>
+      <div id="checks"></div>
+      <button id="evidence">Prepare evidence JSON</button>
+      <label>Evidence (copy and save with your test notes) <textarea id="report" rows="16" readonly></textarea></label>
+    </main>
+    <script type="module" src="./live-assistant-proof.js"></script>
+  </body>
+</html>

@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
-import { SlidersHorizontal, AudioLines, NotebookPen, MessageSquareText, Blocks, Cpu } from 'lucide-react';
+import { SlidersHorizontal, AudioLines, NotebookPen, MessageSquareText, Radio, Blocks, Cpu } from 'lucide-react';
 import { useApp } from '../lib/app-context.js';
 import { providerConfigKeys } from '../lib/providers.js';
 import { PageHeader, SaveBar, SegmentedControl } from './ui/index.jsx';
@@ -7,7 +7,9 @@ import GeneralSection from './settings/GeneralSection.jsx';
 import TranscriptionSection from './settings/TranscriptionSection.jsx';
 import NotesSection from './settings/NotesSection.jsx';
 import MeetingRecallSection from './settings/MeetingRecallSection.jsx';
+import LiveAssistantSection from './settings/LiveAssistantSection.jsx';
 import { RECALL_DEFAULTS, recallFormFromConfig, recallSettingsError } from '../lib/recallSettings.js';
+import { LIVE_ASSISTANT_DEFAULTS, liveAssistantFormFromConfig, liveAssistantSettingsError } from '../lib/liveAssistantSettings.js';
 import IntegrationsSection from './settings/IntegrationsSection.jsx';
 import SystemSection from './settings/SystemSection.jsx';
 
@@ -16,6 +18,7 @@ const TABS = [
   { value: 'transcription', label: 'Transcription', icon: AudioLines },
   { value: 'notes', label: 'Notes', icon: NotebookPen },
   { value: 'recall', label: 'Meeting Recall', icon: MessageSquareText },
+  { value: 'live-assistant', label: 'Live Assistant', icon: Radio },
   { value: 'integrations', label: 'Integrations', icon: Blocks },
   { value: 'system', label: 'System', icon: Cpu },
 ];
@@ -37,6 +40,7 @@ function storeTab(tab) {
 
 const DEFAULT_FORM = {
   ...RECALL_DEFAULTS,
+  liveAssistant: LIVE_ASSISTANT_DEFAULTS,
   sttService: 'google',
   sttModels: {},
   llmProvider: 'gemini',
@@ -76,6 +80,7 @@ function formFromConfig(cfg, providers) {
   return {
     ...providerFields,
     ...recallFormFromConfig(cfg),
+    liveAssistant: liveAssistantFormFromConfig(cfg),
     sttService: cfg.sttService || 'google',
     sttModels: cfg.sttModels || {},
     llmProvider: cfg.llmProvider || 'gemini',
@@ -122,7 +127,8 @@ export default function Settings({ onSave }) {
   const [defaultMdSystemPrompt, setDefaultMdSystemPrompt] = useState('');
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
-  const [recallReset, setRecallReset] = useState(0);
+  const [saveRevision, setSaveRevision] = useState(0);
+  const [testReset, setTestReset] = useState(0);
 
   const isDirty = useMemo(() => {
     if (!initialForm) return false;
@@ -206,8 +212,11 @@ export default function Settings({ onSave }) {
     try {
       const recallError = recallSettingsError(form, providers?.llm);
       if (recallError) throw new Error(recallError);
+      const assistantError = liveAssistantSettingsError(form.liveAssistant);
+      if (assistantError) throw new Error(assistantError);
       await onSave(form);
       setInitialForm({ ...form });
+      setSaveRevision(value => value + 1);
       setSaved(true);
     } catch (err) {
       addToast(`Couldn't save settings: ${err?.message || 'unknown error'}`, 'error');
@@ -217,7 +226,7 @@ export default function Settings({ onSave }) {
   };
 
   const handleDiscard = () => {
-    setRecallReset((value) => value + 1);
+    setTestReset((value) => value + 1);
     if (initialForm) setForm(initialForm);
   };
 
@@ -232,13 +241,16 @@ export default function Settings({ onSave }) {
         />
 
         <div className="mb-32 overflow-x-auto">
-          <SegmentedControl label="Settings sections" options={TABS} value={tab} onChange={handleTabChange} revealIcon />
+          <SegmentedControl label="Settings sections" options={TABS} value={tab} onChange={handleTabChange} revealIcon
+            idPrefix="settings" className="min-w-max whitespace-nowrap" />
         </div>
 
         {TABS.map((t) => (
           <div
             key={t.value}
             role="tabpanel"
+            id={`settings-panel-${t.value}`}
+            aria-labelledby={`settings-tab-${t.value}`}
             aria-label={t.label}
             hidden={tab !== t.value}
           >
@@ -253,7 +265,10 @@ export default function Settings({ onSave }) {
               />
             )}
             {t.value === 'integrations' && <IntegrationsSection form={form} onChange={handleChange} />}
-            {t.value === 'recall' && <MeetingRecallSection form={form} onChange={handleChange} active={tab === 'recall'} resetToken={recallReset} savedShortcut={initialForm?.recallShortcut} />}
+            {t.value === 'recall' && <MeetingRecallSection form={form} onChange={handleChange} active={tab === 'recall'} resetToken={testReset} savedShortcut={initialForm?.recallShortcut} />}
+            {t.value === 'live-assistant' && <LiveAssistantSection preferences={form.liveAssistant} onChange={handleChange}
+              active={tab === 'live-assistant'} resetToken={testReset} savedForm={Boolean(initialForm)} saveRevision={saveRevision}
+              savedEnabled={initialForm?.liveAssistant?.enabled === true} onOpenNotes={() => handleTabChange('notes')} />}
             {t.value === 'system' && <SystemSection active={tab === 'system'} />}
           </div>
         ))}

@@ -1,0 +1,5 @@
+{
+  "defaults": { "enabled": false, "language": "en", "voice": "hannah" },
+  "languages": ["en"],
+  "voices": ["autumn", "diana", "hannah", "austin", "daniel", "troy"]
+}
