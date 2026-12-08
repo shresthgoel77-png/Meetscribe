@@ -189,6 +189,20 @@ describe('Live Assistant owned loopback and queue', () => {
     env.input.dispose();
   });
 
+  it('drops worklet audio from the old source revision when the selection changes', async () => {
+    const env = fixture(); await env.start();
+    const initialEpoch = env.epoch();
+    env.event('turn-started', { turnId: 'old-answer', kind: 'answer' });
+    env.send(1);
+    env.event('sources-changed', { sourceRevision: 1, sources: [] });
+    env.event('turn-ended', { turnId: 'old-answer', reason: 'SOURCES_CHANGED' });
+    env.send(2, { epoch: initialEpoch });
+    expect(env.bridge.submitAudio).not.toHaveBeenCalled();
+    env.send(3);
+    expect(env.bridge.submitAudio.mock.calls.map(call => call[1][0])).toEqual([3]);
+    env.input.dispose();
+  });
+
   it('drops a queued clip and late acknowledgements on Pause', async () => {
     const env = fixture(); await env.start();
     const invoked = deferred();

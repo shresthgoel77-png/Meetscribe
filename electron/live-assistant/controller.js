@@ -12,7 +12,7 @@ const MINIMUM_STT_COST = Object.freeze({ sttRequests: 1, sttAudioMs: 1, sttBille
 function createLiveAssistantController({
   getEnabled, isAvailable, ownerAlive, send, getMeetingKey = () => null,
   getVerifiedRoute = () => null, getAccountGrant = () => null, providers = {}, now = () => Date.now(),
-  getGroqKeyConfigured = () => false,
+  getGroqKeyConfigured = () => false, corpus,
 }) {
   const budget = createBudget({ getAccountGrant, now });
   let session = null;
@@ -38,6 +38,21 @@ function createLiveAssistantController({
     try { turn.stopPlayback?.(); } catch { /* The route signal is already aborted. */ }
     if (turn.kind === 'speech') suppressPlayback(current, false);
   }
+  function sourceState(current) {
+    return { sourceRevision: current.sourceRevision, sources: current.sources.map(ref => ({ ...ref })) };
+  }
+  function changeSources(current, sources) {
+    if (sources.length === current.sources.length && sources.every((ref, i) =>
+      ref.documentId === current.sources[i].documentId && ref.versionId === current.sources[i].versionId)) return;
+    current.sources = sources;
+    current.sourceRevision++;
+    current.listenSince = now();
+    current.speech = null;
+    const turnId = current.turn?.id;
+    cancelTurn(current);
+    emit(current, 'sources-changed', sourceState(current));
+    if (turnId) emit(current, 'turn-ended', { turnId, reason: 'SOURCES_CHANGED', speakable: false });
+  }
   function pause(current, reason, deniedCost = null) {
     current.state = 'paused';
     current.deniedCost = deniedCost;
@@ -62,6 +77,7 @@ function createLiveAssistantController({
       if (closed) end(session, closed);
       else if (session.route?.signal.aborted) end(session, 'ROUTE_LOST');
       else if (now() >= session.expiresAt) end(session, 'SESSION_EXPIRED');
+      else if (corpus && session.sources.length) changeSources(session, corpus.currentRefs(session.sources));
     }
   }
   function sameOwner(left, right) {
@@ -82,7 +98,7 @@ function createLiveAssistantController({
   function view(current) {
     return { sessionId: current.id, mode: current.mode, state: current.state, muted: current.muted,
       expiresAt: current.expiresAt, language: current.language, captureBlockedUntil: current.captureBlockedUntil,
-      activeTurnId: current.turn?.id ?? null, speakableTurnId: current.speech?.answerTurnId ?? null };
+      activeTurnId: current.turn?.id ?? null, speakableTurnId: current.speech?.answerTurnId ?? null, ...sourceState(current) };
   }
   function ready(current) {
     if (current.state !== 'active') throw err('PAUSED');
@@ -94,7 +110,7 @@ function createLiveAssistantController({
   }
   function currentTurn(current, turn) {
     refresh();
-    if (session !== current || current.turn !== turn || turn.abort.signal.aborted) throw err('CANCELLED');
+    if (session !== current || current.turn !== turn || current.sourceRevision !== turn.sourceRevision || turn.abort.signal.aborted) throw err('CANCELLED');
     if (now() >= turn.expiresAt) {
       cancelTurn(current);
       emit(current, 'turn-ended', { turnId: turn.id, reason: 'TURN_TIMEOUT' });
@@ -130,7 +146,8 @@ function createLiveAssistantController({
     }
   }
   function launch(current, kind, run) {
-    const turn = { id: randomUUID(), kind, abort: new AbortController(), expiresAt: Math.min(now() + LIMITS.turnMs, current.expiresAt) };
+    const turn = { id: randomUUID(), kind, sourceRevision: current.sourceRevision, abort: new AbortController(),
+      expiresAt: Math.min(now() + LIMITS.turnMs, current.expiresAt) };
     current.turn = turn;
     turn.timer = setTimeout(() => {
       if (current.turn !== turn) return;
@@ -147,7 +164,7 @@ function createLiveAssistantController({
         await run(turn);
         currentTurn(current, turn);
       } catch (error) {
-        reason = ['NO_SPEECH', 'TIMEOUT'].includes(error?.code) ? error.code : 'PROVIDER_FAILED';
+        reason = ['NO_SPEECH', 'NO_EVIDENCE', 'TIMEOUT'].includes(error?.code) ? error.code : 'PROVIDER_FAILED';
       } finally {
         if (session === current && current.turn === turn) {
           current.turn = null;
@@ -208,7 +225,8 @@ function createLiveAssistantController({
       }
       const current = { id: randomUUID(), owner, mode, language, route, meetingKey: getMeetingKey(), listenSince: now(),
         captureSuppressed: false, captureBlockedUntil: 0, utterances: new Set(), recentClips: new Map(),
-        state: 'active', muted: true, speechEpoch: 0, turn: null, speech: null, expiresAt: now() + LIMITS.sessionMs };
+        state: 'active', muted: true, speechEpoch: 0, turn: null, speech: null, expiresAt: now() + LIMITS.sessionMs,
+        sources: [], sourceRevision: 0 };
       session = current;
       current.onRouteLost = () => { if (session === current) end(current, 'ROUTE_LOST'); };
       route?.signal.addEventListener('abort', current.onRouteLost, { once: true });
@@ -216,6 +234,22 @@ function createLiveAssistantController({
       current.timer.unref?.();
       emit(current, 'started', { mode, muted: true, expiresAt: current.expiresAt });
       return view(current);
+    },
+    async selectSources(owner, id, refs) {
+      owned(owner, id);
+      await corpus.list();
+      const current = owned(owner, id);
+      changeSources(current, corpus.validateSelection(refs));
+      return sourceState(current);
+    },
+    retrieveSources(owner, id, question) {
+      const current = owned(owner, id);
+      return { sourceRevision: current.sourceRevision, passages: corpus.retrieve(current.sources, question) };
+    },
+    resolveSource(owner, id, ref, passageId) {
+      const current = owned(owner, id);
+      if (!current.sources.some(item => item.documentId === ref.documentId && item.versionId === ref.versionId)) throw err('DOCUMENT_CHANGED');
+      return { sourceRevision: current.sourceRevision, passage: corpus.resolve(ref, passageId) };
     },
     pause(owner, id) { const current = owned(owner, id); if (current.state !== 'paused') pause(current, 'USER_PAUSE'); },
     resume(owner, id) {
@@ -261,8 +295,11 @@ function createLiveAssistantController({
         if (typeof question === 'string' && !question.trim()) throw err('NO_SPEECH');
         if (!textFits(question, LIMITS.textBytes)) throw err('INVALID_TRANSCRIPT');
         if (!answerAvailable) return; // Stage 06 can transcribe before the answer provider is wired.
+        const passages = corpus?.retrieve(current.sources, question);
+        if (passages?.length === 0) throw err('NO_EVIDENCE');
         // The main-owned preparation step supplies the entire prompt and output validator.
-        const plan = providers.prepareAnswer(question, turn.abort.signal);
+        const evidence = passages && { sourceRevision: turn.sourceRevision, passages };
+        const plan = providers.prepareAnswer(question, turn.abort.signal, evidence);
         if (!plan) return;
         const { systemPrompt, userPrompt, accept } = plan;
         if (typeof systemPrompt !== 'string' || typeof accept !== 'function' || !textFits(userPrompt, LIMITS.promptBytes)) throw err('INVALID_PLAN');
@@ -275,7 +312,7 @@ function createLiveAssistantController({
         const accepted = accept(generated);
         if (speechEpoch === current.speechEpoch && canSpeak(current) &&
             typeof accepted?.speechText === 'string' && accepted.speechText.trim() && accepted.speechText.length <= LIMITS.speechCharacters) {
-          current.speech = { answerTurnId: turn.id, text: accepted.speechText };
+          current.speech = { answerTurnId: turn.id, sourceRevision: turn.sourceRevision, text: accepted.speechText };
         }
       });
     },
@@ -283,7 +320,7 @@ function createLiveAssistantController({
       const current = owned(owner, id);
       ready(current);
       if (!canSpeak(current)) throw err('SPEECH_UNAVAILABLE');
-      if (current.speech?.answerTurnId !== answerTurnId) throw err('STALE_TURN');
+      if (current.speech?.answerTurnId !== answerTurnId || current.speech.sourceRevision !== current.sourceRevision) throw err('STALE_TURN');
       const { text } = current.speech;
       current.speech = null;
       return launch(current, 'speech', async turn => {

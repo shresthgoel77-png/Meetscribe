@@ -100,6 +100,10 @@ export function createLiveAssistantInput({
       queued = null;
       updateWorklet();
     }
+    if (event.type === 'sources-changed') {
+      queued = null;
+      updateWorklet();
+    }
     onEvent(event);
     void drain();
   });

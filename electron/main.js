@@ -45,6 +45,7 @@ const meetingDetector = require('./detection/meeting-detector');
 const { showOverlay, hideOverlay, overlayClosed, destroyOverlay, resizeOverlay, moveOverlay, setOverlayTheme, getOverlayWindow } = require('./overlay/overlay-window');
 const { registerRecallIpc } = require('./services/recall-ipc');
 const { registerLiveAssistantIpc } = require('./live-assistant/ipc');
+const { createLiveAssistantCorpus } = require('./live-assistant/corpus');
 const { createRecallWindowController } = require('./overlay/recall-window');
 const { createRecallShortcutController } = require('./services/recall-shortcut');
 const { getPermissionStatus, requestPermission, openPermissionSettings } = require('./services/permissions');
@@ -1805,6 +1806,15 @@ app.whenReady().then(async () => {
   liveAssistantIpc = registerLiveAssistantIpc({
     ipcMain,
     getMainWindow: () => mainWindow,
+    corpus: createLiveAssistantCorpus({ directory: path.join(app.getPath('userData'), 'live-assistant') }),
+    async pickDocuments(window, multiple) {
+      const { canceled, filePaths } = await dialog.showOpenDialog(window, {
+        title: multiple ? 'Import Live Assistant documents' : 'Replace Live Assistant document',
+        properties: multiple ? ['openFile', 'multiSelections', 'dontAddToRecent'] : ['openFile', 'dontAddToRecent'],
+        filters: [{ name: 'TXT, Markdown and PDF', extensions: ['txt', 'md', 'markdown', 'pdf'] }],
+      });
+      return canceled ? [] : filePaths;
+    },
     isAvailable: () => process.platform === 'win32' && process.arch === 'x64',
     getEnabled: () => store.get('liveAssistant')?.enabled === true,
     getGroqKeyConfigured: () => Boolean(store.get('groqApiKey')?.trim()),

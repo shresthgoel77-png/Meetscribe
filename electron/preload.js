@@ -99,6 +99,22 @@ contextBridge.exposeInMainWorld('meetscribe', {
 
   liveAssistant: {
     status: () => ipcRenderer.invoke('live-assistant:status'),
+    documents: {
+      list: () => ipcRenderer.invoke('live-assistant:documents:list'),
+      import: () => ipcRenderer.invoke('live-assistant:documents:import'),
+      replace: (documentId, versionId) => ipcRenderer.invoke('live-assistant:documents:replace', { documentId, versionId }),
+      remove: (documentId, versionId) => ipcRenderer.invoke('live-assistant:documents:remove', { documentId, versionId }),
+      select: (sessionId, sources) => {
+        if (!Array.isArray(sources) || sources.length > 12) return Promise.resolve({ ok: false, code: 'INVALID_REQUEST' });
+        return ipcRenderer.invoke('live-assistant:documents:select', { sessionId, sources });
+      },
+      retrieve: (sessionId, question) => {
+        if (typeof question !== 'string' || question.length > 2000) return Promise.resolve({ ok: false, code: 'INVALID_REQUEST' });
+        return ipcRenderer.invoke('live-assistant:documents:retrieve', { sessionId, question });
+      },
+      resolve: (sessionId, documentId, versionId, passageId) =>
+        ipcRenderer.invoke('live-assistant:documents:resolve', { sessionId, documentId, versionId, passageId }),
+    },
     testOrpheus: (testId, voice) => ipcRenderer.invoke('live-assistant:test-orpheus', { testId, voice }),
     cancelTest: (testId) => ipcRenderer.invoke('live-assistant:cancel-test', { testId }),
     start: (mode, language, acknowledgeAllSystem) => ipcRenderer.invoke('live-assistant:start', {

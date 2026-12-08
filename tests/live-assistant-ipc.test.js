@@ -2,25 +2,31 @@ import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const require = createRequire(import.meta.url);
 const { registerLiveAssistantIpc } = require('../electron/live-assistant/ipc');
 const { LIMITS } = require('../electron/live-assistant/controller');
+const { createLiveAssistantCorpus } = require('../electron/live-assistant/corpus');
 const URL = 'file:///C:/Program%20Files/MeetScribe/resources/app.asar/dist/renderer/index.html';
 const STALE = 'd4ba45c8-d148-4283-894f-16f538f3c462';
 const limits = { sttRequests: 12, sttAudioMs: 120000, sttBilledMs: 180000, llmRequests: 20, llmTokens: 12000, ttsRequests: 12, ttsCharacters: 1800 };
 const makeFrame = url => ({ url, parent: null, detached: false, send: vi.fn() });
 const settle = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
 const registrations = [];
+const tempRoots = [];
 
 function windowFixture(url = URL) {
   const contents = Object.assign(new EventEmitter(), { mainFrame: makeFrame(url), session: {}, isDestroyed: () => false });
   return Object.assign(new EventEmitter(), { webContents: contents, isDestroyed: () => false });
 }
 
-function fixture({ url = URL, enabled = true, available = true, routeVerified = false, grantLimits = limits, groqKeyConfigured = false } = {}) {
+function fixture({ url = URL, enabled = true, available = true, routeVerified = false, grantLimits = limits, groqKeyConfigured = false,
+  corpus, pickDocuments } = {}) {
   const handlers = new Map();
   const ipcMain = { handle: (channel, fn) => handlers.set(channel, fn), removeHandler: channel => handlers.delete(channel) };
   const windows = { active: windowFixture(url) };
@@ -34,7 +40,7 @@ function fixture({ url = URL, enabled = true, available = true, routeVerified = 
     synthesize: vi.fn(async () => ({ audio: Uint8Array.of(1, 2, 3), privateProviderField: 'fixture' })),
   };
   const options = { ipcMain, getMainWindow: () => windows.active, getEnabled: () => policy.enabled, isAvailable: () => policy.available,
-    getGroqKeyConfigured: () => groqKeyConfigured,
+    getGroqKeyConfigured: () => groqKeyConfigured, corpus, pickDocuments,
     getVerifiedRoute: vi.fn(() => routeVerified ? route : null), getMeetingKey: () => 'matched-call', getAccountGrant: () => policy.grant, providers };
   const registration = registerLiveAssistantIpc(options);
   registrations.push(registration);
@@ -50,7 +56,28 @@ function fixture({ url = URL, enabled = true, available = true, routeVerified = 
   return { call, start, event, registration, providers, policy, route, routeSignal, windows, attach, options, handlers,
     events: () => event().senderFrame.send.mock.calls.map(([, payload]) => payload) };
 }
-afterEach(() => { for (const registration of registrations.splice(0)) registration.dispose(); vi.useRealTimers(); });
+afterEach(async () => {
+  for (const registration of registrations.splice(0)) registration.dispose();
+  vi.useRealTimers();
+  await Promise.all(tempRoots.splice(0).map(root => rm(root, { recursive: true, force: true, maxRetries: 3 })));
+});
+
+const docRef = ({ documentId, versionId }) => ({ documentId, versionId });
+async function corpusFixture({ extract, ...options } = {}) {
+  const root = await mkdtemp(join(tmpdir(), 'meetscribe-corpus-ipc-'));
+  tempRoots.push(root);
+  const paths = [join(root, 'Agenda.md'), join(root, 'Unselected.txt')];
+  await Promise.all([writeFile(paths[0], '# Delivery\nNeha approved 42 units.'), writeFile(paths[1], 'Neha approved 99 private units.')]);
+  const corpus = createLiveAssistantCorpus({ directory: join(root, 'live-assistant'), extract });
+  const pickDocuments = vi.fn(async () => paths);
+  const env = fixture({ ...options, corpus, pickDocuments });
+  const add = async () => {
+    const result = await env.call('documents:import');
+    expect(result).toMatchObject({ ok: true, value: { rejected: [] } });
+    return result.value.imported;
+  };
+  return { ...env, corpus, pickDocuments, paths, add };
+}
 
 function wav(ms = 100, rate = 16000, amplitude = 2000) {
   const dataBytes = ms * rate / 1000 * 2;
@@ -373,6 +400,172 @@ describe('Live Assistant Orpheus settings test', () => {
   });
 });
 
+describe('Live Assistant corpus IPC', { timeout: 30_000 }, () => {
+  it.each(['disabled', 'unavailable'])('keeps %s document calls idle', async gate => {
+    const extract = vi.fn();
+    const env = await corpusFixture({ extract, enabled: gate !== 'disabled', available: gate !== 'unavailable' });
+    const list = vi.spyOn(env.corpus, 'list');
+    const ref = { documentId: STALE, versionId: STALE };
+    for (const [channel, request] of [['list'], ['import'], ['replace', ref], ['remove', ref],
+      ['select', { sessionId: STALE, sources: [] }], ['retrieve', { sessionId: STALE, question: 'Neha' }]]) {
+      expect(await env.call(`documents:${channel}`, request)).toEqual({ ok: false, code: gate.toUpperCase() });
+    }
+    expect(env.pickDocuments).not.toHaveBeenCalled();
+    expect(list).not.toHaveBeenCalled();
+    expect(extract).not.toHaveBeenCalled();
+    expect(env.call('status').value.session).toBeNull();
+  });
+
+  it('handles picker cancellation or failure without opening a selected path', async () => {
+    const extract = vi.fn();
+    const env = await corpusFixture({ extract });
+    env.pickDocuments.mockResolvedValueOnce([]).mockRejectedValueOnce(new Error(env.paths[0]));
+    expect(await env.call('documents:import')).toEqual({ ok: true, value: { imported: [], rejected: [] } });
+    expect(await env.call('documents:import')).toEqual({ ok: false, code: 'PICK_FAILED' });
+    expect(extract).not.toHaveBeenCalled();
+  });
+
+  it('rejects forged frame, path, reference and query inputs before picker or retrieval', async () => {
+    const env = await corpusFixture();
+    for (const [channel, payload] of [['list'], ['import'], ['remove', { documentId: STALE, versionId: STALE }]]) {
+      expect(env.call(`documents:${channel}`, payload, { ...env.event(), senderFrame: makeFrame(URL) }).code).toBe('FORBIDDEN');
+    }
+    expect(env.call('documents:import', { paths: env.paths }).code).toBe('INVALID_REQUEST');
+    expect(await env.call('documents:replace', { documentId: STALE, versionId: STALE })).toEqual({ ok: false, code: 'DOCUMENT_CHANGED' });
+    expect(env.pickDocuments).not.toHaveBeenCalled();
+    const sessionId = env.start();
+    for (const sources of [[{ documentId: env.paths[0], versionId: STALE }], Array(1), Array(13).fill({}), [{ documentId: STALE, versionId: STALE, path: env.paths[0] }]]) {
+      expect(env.call('documents:select', { sessionId, sources }).code).toBe('INVALID_REQUEST');
+    }
+    expect(env.call('documents:retrieve', { sessionId, question: 'ब'.repeat(1000) }).code).toBe('INVALID_REQUEST');
+    expect(env.call('documents:resolve', { sessionId, documentId: STALE, versionId: STALE, passageId: env.paths[0] }).code).toBe('INVALID_REQUEST');
+  });
+
+  it('returns only the explicit session selection with stable IDs and no excerpts in owner events', async () => {
+    const env = await corpusFixture();
+    const [first, second] = await env.add();
+    expect(env.pickDocuments).toHaveBeenCalledExactlyOnceWith(env.windows.active, true);
+    expect(JSON.stringify(await env.call('documents:list'))).not.toMatch(/hash|path|approved/);
+    const sessionId = env.start();
+    const question = 'Neha approved';
+    const retrieve = id => env.call('documents:retrieve', { sessionId: id, question });
+    expect(retrieve(sessionId).value).toEqual({ sourceRevision: 0, passages: [] });
+    env.call('submit-text', { sessionId, text: question });
+    await settle();
+    expect(env.providers.generate).not.toHaveBeenCalled();
+    expect(env.events().at(-1)).toMatchObject({ reason: 'NO_EVIDENCE' });
+    const refs = [docRef(first)];
+    expect((await env.call('documents:select', { sessionId, sources: refs })).value).toEqual({ sourceRevision: 1, sources: refs });
+    expect(await env.call('documents:select', { sessionId, sources: [...refs, ...refs] })).toEqual({ ok: false, code: 'INVALID_REQUEST' });
+    expect(retrieve(STALE).code).toBe('STALE_SESSION');
+    const reply = retrieve(sessionId);
+    expect(reply.value.passages).toMatchObject([{ title: 'Agenda.md', excerpt: '# Delivery\nNeha approved 42 units.' }]);
+    const [passage] = reply.value.passages;
+    const citation = { sessionId, ...docRef(first), passageId: passage.passageId };
+    expect(env.call('documents:resolve', citation).value.passage).toMatchObject({ excerpt: passage.excerpt, locator: passage.locator });
+    expect(env.call('documents:resolve', { ...citation, ...docRef(second) }).code).toBe('DOCUMENT_CHANGED');
+    env.call('submit-text', { sessionId, text: question });
+    expect(env.providers.prepareAnswer).toHaveBeenCalledExactlyOnceWith(question, expect.any(AbortSignal), reply.value);
+    await settle();
+    expect(JSON.stringify(env.events())).not.toMatch(/approved|99 private|Agenda\.md/);
+    env.call('stop', { sessionId });
+    const next = env.start();
+    expect(retrieve(next).value).toEqual({ sourceRevision: 0, passages: [] });
+  });
+
+  it.each(['navigation', 'disable', 'quit'])('discards a pending picker result on %s before reading a file', async cause => {
+    const extract = vi.fn();
+    const env = await corpusFixture({ extract });
+    const dialog = Promise.withResolvers();
+    env.pickDocuments.mockReturnValueOnce(dialog.promise);
+    const pending = env.call('documents:import');
+    if (cause === 'navigation') env.event().sender.emit('did-start-navigation', { isMainFrame: true });
+    if (cause === 'disable') { env.policy.enabled = false; env.registration.refresh(); }
+    if (cause === 'quit') env.registration.dispose();
+    dialog.resolve(env.paths);
+    expect(await pending).toEqual({ ok: false, code: 'CANCELLED' });
+    expect(extract).not.toHaveBeenCalled();
+    expect(await env.corpus.list()).toEqual([]);
+  });
+
+  it('holds a single mutation slot, aborts extraction on owner loss, and publishes no partial write', async () => {
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const extract = vi.fn(options => { entered.resolve(options); return release.promise; });
+    const env = await corpusFixture({ extract });
+    const pending = env.call('documents:import');
+    const { signal } = await entered.promise;
+    expect(await env.call('documents:import')).toEqual({ ok: false, code: 'CORPUS_BUSY' });
+    expect(env.pickDocuments).toHaveBeenCalledOnce();
+    env.event().sender.emit('render-process-gone');
+    expect(signal.aborted).toBe(true);
+    release.resolve({});
+    expect(await pending).toEqual({ ok: false, code: 'CANCELLED' });
+    expect(await env.corpus.list()).toEqual([]);
+  });
+
+  async function revoke(env, action, sessionId, source) {
+    if (action === 'deselect') return env.call('documents:select', { sessionId, sources: [] });
+    if (action === 'delete') return env.call('documents:remove', docRef(source));
+    env.pickDocuments.mockResolvedValueOnce([env.paths[1]]);
+    return env.call('documents:replace', docRef(source));
+  }
+
+  it.each(['deselect', 'delete', 'replace'])('revokes an in-flight answer and its citations on %s', async action => {
+    const env = await corpusFixture();
+    const [source, unselected] = await env.add();
+    const sessionId = env.start();
+    const sources = [docRef(source)];
+    await env.call('documents:select', { sessionId, sources });
+    const pending = Promise.withResolvers();
+    env.providers.generate.mockReturnValueOnce(pending.promise);
+    const question = 'approved units';
+    const [passage] = env.call('documents:retrieve', { sessionId, question }).value.passages;
+    const { turnId } = env.call('submit-text', { sessionId, text: question }).value;
+    const signal = env.providers.generate.mock.calls[0][0].signal;
+    await env.call('documents:select', { sessionId, sources });
+    await env.call('documents:remove', docRef(unselected));
+    expect(signal.aborted).toBe(false);
+    expect((await revoke(env, action, sessionId, source)).ok).toBe(true);
+    expect(signal.aborted).toBe(true);
+    expect(env.events().at(-1)).toMatchObject({ turnId, reason: 'SOURCES_CHANGED', speakable: false });
+    expect(env.call('status').value.session).toMatchObject({ sources: [], sourceRevision: 2, activeTurnId: null });
+    expect(env.call('documents:resolve', { sessionId, ...docRef(source), passageId: passage.passageId }).code).toBe('DOCUMENT_CHANGED');
+    expect(env.call('documents:retrieve', { sessionId, question }).value.passages).toEqual([]);
+    const count = env.events().length;
+    pending.resolve('late answer'); await settle();
+    expect(env.events()).toHaveLength(count);
+    expect(env.providers.synthesize).not.toHaveBeenCalled();
+  });
+
+  it.each([['deselect', 'queued'], ['delete', 'synthesizing'], ['replace', 'playing']])('stops %s from leaving %s speech tied to old sources', async (action, phase) => {
+    const env = await corpusFixture({ routeVerified: true });
+    const [source] = await env.add();
+    const sessionId = env.start('routed');
+    await env.call('documents:select', { sessionId, sources: [docRef(source)] });
+    env.call('mute', { sessionId, muted: false });
+    const { turnId } = env.call('submit-text', { sessionId, text: 'delivery' }).value;
+    await settle();
+    const request = { sessionId, turnId };
+    expect(env.call('status').value.session.speakableTurnId).toBe(turnId);
+    const pending = Promise.withResolvers();
+    if (phase === 'synthesizing') env.providers.synthesize.mockReturnValueOnce(pending.promise);
+    if (phase === 'playing') env.route.play.mockReturnValueOnce(pending.promise);
+    if (phase !== 'queued') env.call('speak', request);
+    await settle();
+    expect((await revoke(env, action, sessionId, source)).ok).toBe(true);
+    expect(env.call('status').value.session).toMatchObject({ activeTurnId: null, speakableTurnId: null });
+    if (phase === 'synthesizing') expect(env.providers.synthesize.mock.calls[0][0].signal.aborted).toBe(true);
+    if (phase === 'playing') {
+      expect(env.route.play.mock.calls[0][1].signal.aborted).toBe(true);
+      expect(env.route.stopPlayback).toHaveBeenCalledOnce();
+    }
+    pending.resolve({ audio: Uint8Array.of(3) }); await settle();
+    expect(env.call('speak', request).code).toBe('STALE_TURN');
+    expect(env.route.play).toHaveBeenCalledTimes(phase === 'playing' ? 1 : 0);
+  });
+});
+
 it('exposes only named preload operations and strips the Electron event', () => {
   let bridge;
   const ipcRenderer = new EventEmitter();
@@ -390,5 +583,8 @@ it('exposes only named preload operations and strips the Electron event', () => 
   unsubscribe(); expect(ipcRenderer.listenerCount('live-assistant:event')).toBe(0);
   bridge.liveAssistant.start('text-only');
   expect(ipcRenderer.invoke).toHaveBeenCalledWith('live-assistant:start', { mode: 'text-only' });
-  expect(Object.keys(bridge.liveAssistant).sort()).toEqual(['cancelTest', 'inputLost', 'mute', 'onEvent', 'pause', 'resume', 'speak', 'start', 'status', 'stop', 'submitAudio', 'submitText', 'testOrpheus']);
+  expect(Object.keys(bridge.liveAssistant).sort()).toEqual(['cancelTest', 'documents', 'inputLost', 'mute', 'onEvent', 'pause', 'resume', 'speak', 'start', 'status', 'stop', 'submitAudio', 'submitText', 'testOrpheus']);
+  expect(Object.keys(bridge.liveAssistant.documents).sort()).toEqual(['import', 'list', 'remove', 'replace', 'resolve', 'retrieve', 'select']);
+  bridge.liveAssistant.documents.import('C:\\forged-path.pdf');
+  expect(ipcRenderer.invoke).toHaveBeenLastCalledWith('live-assistant:documents:import');
 });
