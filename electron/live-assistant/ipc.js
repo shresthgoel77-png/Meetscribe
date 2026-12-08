@@ -8,7 +8,7 @@ const STATUS_EVENT = 'live-assistant:event';
 const PUBLIC_ERRORS = new Set(['INVALID_REQUEST', 'INVALID_AUDIO', 'FORBIDDEN', 'UNAVAILABLE', 'DISABLED', 'BUSY', 'STALE_SESSION',
   'ROUTE_UNVERIFIED', 'PAUSED', 'RATE_LIMITED', 'CAPACITY_UNVERIFIED', 'BUDGET_EXHAUSTED', 'PROVIDER_UNAVAILABLE', 'SPEECH_UNAVAILABLE', 'STALE_TURN',
   'GROQ_KEY_REQUIRED', 'GROQ_ACCESS_DENIED', 'PROVIDER_FAILED', 'CANCELLED', 'TIMEOUT', 'CAPTURE_CONSENT_REQUIRED',
-  'NO_SPEECH', 'UTTERANCE_EXPIRED', 'DUPLICATE_UTTERANCE', 'PLAYBACK_SUPPRESSED', ...CORPUS_ERRORS]);
+  'NO_SPEECH', 'UTTERANCE_EXPIRED', 'DUPLICATE_UTTERANCE', 'PLAYBACK_SUPPRESSED', 'CONTROLS_HIDDEN', ...CORPUS_ERRORS]);
 const LOSS_REASONS = new Set(['PERMISSION_LOST', 'DEVICE_LOST', 'INPUT_ENDED']);
 const registrations = new WeakMap();
 const fail = code => { throw Object.assign(new Error(code), { code }); };
@@ -35,7 +35,7 @@ function audioInput(audio, mimeType) {
   return { audio: owned, ...inspectUtterance(owned) };
 }
 
-function registerLiveAssistantIpc({ ipcMain, getMainWindow, corpus, pickDocuments, ...options }) {
+function registerLiveAssistantIpc({ ipcMain, getMainWindow, corpus, pickDocuments, controlsVisible = () => true, ...options }) {
   if (registrations.has(ipcMain)) return registrations.get(ipcMain);
   let watch = null;
   let disposed = false;
@@ -50,7 +50,7 @@ function registerLiveAssistantIpc({ ipcMain, getMainWindow, corpus, pickDocument
         owner.frame.parent === null && !owner.frame.detached && owner.frame.url === watch.url;
     } catch { return false; }
   }
-  const controller = createLiveAssistantController({ ...options, ownerAlive, corpus,
+  const controller = createLiveAssistantController({ ...options, ownerAlive, corpus, controlsVisible: () => Boolean(watch && controlsVisible(watch.window)),
     send(owner, payload) { try { owner.frame.send(STATUS_EVENT, payload); } catch { invalidate(); } },
   });
   function invalidate() {
@@ -66,6 +66,7 @@ function registerLiveAssistantIpc({ ipcMain, getMainWindow, corpus, pickDocument
     if (!watch) return;
     invalidate();
     for (const [name, listener] of watch.listeners) watch.contents.removeListener(name, listener);
+    for (const name of ['hide', 'minimize']) watch.window.removeListener(name, watch.hidden);
     watch.window.removeListener('closed', detach);
     watch = null;
   }
@@ -93,6 +94,8 @@ function registerLiveAssistantIpc({ ipcMain, getMainWindow, corpus, pickDocument
     };
     current.listeners = [['did-start-navigation', nav], ['did-navigate-in-page', inPage], ['did-finish-load', loaded],
       ['render-process-gone', invalidate], ['destroyed', detach]];
+    current.hidden = () => { if (current.owner) controller.controlsHidden(current.owner); };
+    for (const name of ['hide', 'minimize']) window.on(name, current.hidden);
     for (const [name, listener] of current.listeners) contents.on(name, listener);
     window.once('closed', detach);
   }

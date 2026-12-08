@@ -153,6 +153,18 @@ describe('Live Assistant owned loopback and queue', () => {
     env.input.dispose();
   });
 
+  it('skips system audio when main stops a session before the Start response arrives', async () => {
+    const env = fixture();
+    const pending = deferred();
+    env.bridge.start.mockReturnValueOnce(pending.promise);
+    const start = env.start();
+    env.event('stopped', { reason: 'CONTROLS_HIDDEN' });
+    pending.resolve({ ok: true, value: { sessionId: 'session' } });
+    await expect(start).rejects.toMatchObject({ code: 'CANCELLED' });
+    expect(env.media.getDisplayMedia).not.toHaveBeenCalled();
+    env.input.dispose();
+  });
+
   it('keeps one latest waiting clip, ignores duplicate sequence numbers and drops expired work', async () => {
     vi.useFakeTimers();
     const env = fixture(); await env.start();

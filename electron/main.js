@@ -46,6 +46,7 @@ const { showOverlay, hideOverlay, overlayClosed, destroyOverlay, resizeOverlay, 
 const { registerRecallIpc } = require('./services/recall-ipc');
 const { registerLiveAssistantIpc } = require('./live-assistant/ipc');
 const { createLiveAssistantCorpus } = require('./live-assistant/corpus');
+const { prepareSuggest } = require('./live-assistant/suggest');
 const { createRecallWindowController } = require('./overlay/recall-window');
 const { createRecallShortcutController } = require('./services/recall-shortcut');
 const { getPermissionStatus, requestPermission, openPermissionSettings } = require('./services/permissions');
@@ -1806,6 +1807,7 @@ app.whenReady().then(async () => {
   liveAssistantIpc = registerLiveAssistantIpc({
     ipcMain,
     getMainWindow: () => mainWindow,
+    controlsVisible: window => window.isVisible() && !window.isMinimized(),
     corpus: createLiveAssistantCorpus({ directory: path.join(app.getPath('userData'), 'live-assistant') }),
     async pickDocuments(window, multiple) {
       const { canceled, filePaths } = await dialog.showOpenDialog(window, {
@@ -1821,6 +1823,10 @@ app.whenReady().then(async () => {
     getMeetingKey: () => meetingDetector.activeMeeting()?.key ?? null,
     // Stage 03 has no verified live route, and no account grant has been established.
     providers: {
+      prepareAnswer: prepareSuggest,
+      generate: request => require('./providers/llm/groq').generate({
+        ...request, json: true, liveAssistant: true, config: { groqApiKey: store.get('groqApiKey') },
+      }),
       transcribe: ({ audio, language, signal }) => require('./providers/stt/groq-live').transcribeUtterance({
         audio, language, signal, apiKey: store.get('groqApiKey'),
       }),

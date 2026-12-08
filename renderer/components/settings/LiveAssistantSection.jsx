@@ -4,6 +4,7 @@ import { Switch } from '../ui/index.jsx';
 import { RowList, SettingRow, SettingsGroup } from './SettingsParts.jsx';
 import { LIVE_ASSISTANT_VOICES } from '../../lib/liveAssistantSettings.js';
 import { createProofPlayback, isCableInput, isExplicitDevice, knownProofWav } from '../../lib/liveAssistantProofAudio.js';
+import LiveAssistantSession from './LiveAssistantSession.jsx';
 
 const NETWORK_ERRORS = {
   GROQ_KEY_REQUIRED: 'Add and save a Groq API key in Notes.',
@@ -26,6 +27,7 @@ export default function LiveAssistantSection({ preferences, onChange, active, re
   const [consent, setConsent] = useState(false);
   const [played, setPlayed] = useState(false);
   const [playing, setPlaying] = useState(false);
+  const [sessionActive, setSessionActive] = useState(false);
   const epoch = useRef(0);
   const networkJob = useRef(null);
   const playbackJob = useRef(null);
@@ -71,7 +73,8 @@ export default function LiveAssistantSection({ preferences, onChange, active, re
     return cancelJobs;
   }, [active, cancelJobs, enabled, resetToken]);
 
-  const canTest = active && enabled && status?.enabled === true && status.available;
+  const ready = enabled && status?.enabled === true;
+  const canTest = active && ready && status.available && !sessionActive;
   function change(field, value) { onChange('liveAssistant', { ...preferences, [field]: value }); }
   function clearPlayback() {
     playbackJob.current?.dispose();
@@ -80,6 +83,12 @@ export default function LiveAssistantSection({ preferences, onChange, active, re
     setPlaying(false);
     setPlayback('Not run');
     setRemote('Not confirmed');
+  }
+
+  function beforeSessionStart() {
+    cancelJobs();
+    clearPlayback();
+    setNetwork('Not run');
   }
 
   async function testNetwork() {
@@ -178,6 +187,9 @@ export default function LiveAssistantSection({ preferences, onChange, active, re
         </RowList>
       </SettingsGroup>
 
+      {active && api?.documents && api.onEvent && <LiveAssistantSession key={resetToken} api={api} status={status} ready={ready}
+        beforeStart={beforeSessionStart} onActivity={setSessionActive} onStatus={setStatus} />}
+
       <SettingsGroup title="Groq connection" icon={<AudioLines size={18} aria-hidden="true" />}
         description="Live Assistant uses your existing Groq API key.">
         <RowList>
@@ -214,7 +226,7 @@ export default function LiveAssistantSection({ preferences, onChange, active, re
               disabled={!canTest || !deviceId || !consent || playing}>Play test tones</button>
           </SettingRow>
         </RowList>
-        {!canTest && <p className="text-caption text-graphite">Enable Live Assistant and save before running tests.</p>}
+        {!canTest && <p className="text-caption text-graphite">{sessionActive ? 'Stop the session before testing the route.' : 'Enable Live Assistant and save before running tests.'}</p>}
         <p role="status" className="text-caption text-graphite">Playback test · {playback}</p>
         <div className="flex flex-wrap items-center gap-8">
           <p role="status" className="text-caption text-graphite">Remote confirmation · {remote}</p>

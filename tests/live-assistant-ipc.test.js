@@ -12,6 +12,8 @@ const require = createRequire(import.meta.url);
 const { registerLiveAssistantIpc } = require('../electron/live-assistant/ipc');
 const { LIMITS } = require('../electron/live-assistant/controller');
 const { createLiveAssistantCorpus } = require('../electron/live-assistant/corpus');
+const { MODEL, prepareSuggest } = require('../electron/live-assistant/suggest');
+const groq = require('../electron/providers/llm/groq');
 const URL = 'file:///C:/Program%20Files/MeetScribe/resources/app.asar/dist/renderer/index.html';
 const STALE = 'd4ba45c8-d148-4283-894f-16f538f3c462';
 const limits = { sttRequests: 12, sttAudioMs: 120000, sttBilledMs: 180000, llmRequests: 20, llmTokens: 12000, ttsRequests: 12, ttsCharacters: 1800 };
@@ -26,13 +28,14 @@ function windowFixture(url = URL) {
 }
 
 function fixture({ url = URL, enabled = true, available = true, routeVerified = false, grantLimits = limits, groqKeyConfigured = false,
-  corpus, pickDocuments } = {}) {
+  llmModel, corpus, pickDocuments } = {}) {
   const handlers = new Map();
   const ipcMain = { handle: (channel, fn) => handlers.set(channel, fn), removeHandler: channel => handlers.delete(channel) };
   const windows = { active: windowFixture(url) };
   const routeSignal = new AbortController();
   const route = { signal: routeSignal.signal, play: vi.fn(async () => {}), stopPlayback: vi.fn() };
-  const policy = { enabled, available, grant: grantLimits ? { expiresAt: Date.now() + 3600000, limits: grantLimits } : null };
+  const policy = { enabled, available, visible: true, routeVerified,
+    grant: grantLimits ? { expiresAt: Date.now() + 3600000, llmModel, limits: grantLimits } : null };
   const providers = {
     transcribe: vi.fn(async () => 'Remote speech sample'),
     prepareAnswer: vi.fn(text => ({ systemPrompt: 'Answer with the supplied evidence.', userPrompt: text, accept: () => ({ speechText: 'Verified draft.' }) })),
@@ -40,8 +43,8 @@ function fixture({ url = URL, enabled = true, available = true, routeVerified = 
     synthesize: vi.fn(async () => ({ audio: Uint8Array.of(1, 2, 3), privateProviderField: 'fixture' })),
   };
   const options = { ipcMain, getMainWindow: () => windows.active, getEnabled: () => policy.enabled, isAvailable: () => policy.available,
-    getGroqKeyConfigured: () => groqKeyConfigured, corpus, pickDocuments,
-    getVerifiedRoute: vi.fn(() => routeVerified ? route : null), getMeetingKey: () => 'matched-call', getAccountGrant: () => policy.grant, providers };
+    getGroqKeyConfigured: () => groqKeyConfigured, controlsVisible: () => policy.visible, corpus, pickDocuments,
+    getVerifiedRoute: vi.fn(() => policy.routeVerified ? route : null), getMeetingKey: () => 'matched-call', getAccountGrant: () => policy.grant, providers };
   const registration = registerLiveAssistantIpc(options);
   registrations.push(registration);
   function attach(win = windows.active) { registration.attachMainWindow(win, url); win.webContents.emit('did-finish-load'); }
@@ -465,7 +468,8 @@ describe('Live Assistant corpus IPC', { timeout: 30_000 }, () => {
     expect(env.call('documents:resolve', citation).value.passage).toMatchObject({ excerpt: passage.excerpt, locator: passage.locator });
     expect(env.call('documents:resolve', { ...citation, ...docRef(second) }).code).toBe('DOCUMENT_CHANGED');
     env.call('submit-text', { sessionId, text: question });
-    expect(env.providers.prepareAnswer).toHaveBeenCalledExactlyOnceWith(question, expect.any(AbortSignal), reply.value);
+    expect(env.providers.prepareAnswer).toHaveBeenCalledExactlyOnceWith(question, expect.any(AbortSignal), reply.value,
+      { sessionLanguage: 'auto', history: [], somePassage: expect.any(Function) });
     await settle();
     expect(JSON.stringify(env.events())).not.toMatch(/approved|99 private|Agenda\.md/);
     env.call('stop', { sessionId });
@@ -563,6 +567,133 @@ describe('Live Assistant corpus IPC', { timeout: 30_000 }, () => {
     pending.resolve({ audio: Uint8Array.of(3) }); await settle();
     expect(env.call('speak', request).code).toBe('STALE_TURN');
     expect(env.route.play).toHaveBeenCalledTimes(phase === 'playing' ? 1 : 0);
+  });
+});
+
+describe('Live Assistant Suggest session', { timeout: 30_000 }, () => {
+  const answer = 'Neha approved 42 units.';
+  const proposed = JSON.stringify({ status: 'answer', claims: [{ text: answer, evidenceId: 'E1', quote: answer }] });
+  const verified = JSON.stringify({ claims: [{ index: 0, supported: true }] });
+  async function suggestFixture(options) {
+    const env = await corpusFixture({ groqKeyConfigured: true, llmModel: MODEL, ...options });
+    env.providers.prepareAnswer.mockImplementation(prepareSuggest);
+    env.providers.generate.mockImplementation(async ({ userPrompt }) => JSON.parse(userPrompt).claims ? verified : proposed);
+    const [source] = await env.add();
+    const sessionId = env.start(options?.routeVerified ? 'routed' : 'text-only');
+    const select = (sources = [docRef(source)]) => env.call('documents:select', { sessionId, sources });
+    const ask = () => env.call('submit-text', { sessionId, text: 'Who approved 42 units?' });
+    const drafts = () => env.events().filter(event => event.type === 'draft');
+    return { ...env, source, sessionId, select, ask, drafts };
+  }
+
+  it('starts idle, checks sources before release, preserves the selected scope and never plays a suggestion', async () => {
+    const env = await suggestFixture({ routeVerified: true });
+    expect(env.providers.transcribe).not.toHaveBeenCalled();
+    expect(env.providers.generate).not.toHaveBeenCalled();
+    expect(env.ask().ok).toBe(true);
+    await settle();
+    expect(env.drafts().at(-1)).toMatchObject({ outcome: 'no-evidence', language: 'en' });
+    expect(env.providers.generate).not.toHaveBeenCalled();
+    await env.select();
+    const { turnId } = env.ask().value;
+    await settle();
+    expect(env.providers.generate).toHaveBeenCalledTimes(2);
+    expect(env.providers.generate.mock.calls.every(([request]) => request.model === MODEL)).toBe(true);
+    expect(JSON.stringify(env.providers.generate.mock.calls)).not.toContain('99 private units');
+    expect(env.drafts().at(-1)).toMatchObject({ turnId, sourceRevision: 1, claims: [{ text: answer, citation: { quote: answer, title: 'Agenda.md' } }] });
+    const speak = { sessionId: env.sessionId, turnId };
+    expect(env.call('speak', speak).code).toBe('SPEECH_UNAVAILABLE');
+    env.call('mute', { sessionId: env.sessionId, muted: false });
+    expect(env.call('status').value.session.speakableTurnId).toBe(turnId);
+    expect(env.providers.synthesize).not.toHaveBeenCalled();
+    expect(env.route.play).not.toHaveBeenCalled();
+    expect(env.call('speak', speak).ok).toBe(true);
+    await settle();
+    expect(env.providers.synthesize).toHaveBeenCalledExactlyOnceWith({ text: answer, signal: expect.any(AbortSignal) });
+    expect(env.route.play).toHaveBeenCalledOnce();
+    expect(env.call('speak', speak).code).toBe('STALE_TURN');
+  });
+
+  it.each(['deselect', 'route loss', 'minimize', 'hide'])('discards an audit result after %s', async cause => {
+    const env = await suggestFixture({ routeVerified: true });
+    await env.select();
+    const finish = Promise.withResolvers();
+    env.providers.generate.mockResolvedValueOnce(proposed).mockReturnValueOnce(finish.promise);
+    expect(env.ask().ok).toBe(true);
+    await settle();
+    const signal = env.providers.generate.mock.calls[1][0].signal;
+    if (cause === 'deselect') await env.select([]);
+    else if (cause === 'route loss') env.routeSignal.abort();
+    else { env.policy.visible = false; env.windows.active.emit(cause); }
+    expect(signal.aborted).toBe(true);
+    finish.resolve(verified); await settle();
+    expect(env.drafts()).toEqual([]);
+    expect(env.providers.synthesize).not.toHaveBeenCalled();
+    expect(env.route.play).not.toHaveBeenCalled();
+    if (cause === 'minimize' || cause === 'hide') {
+      expect(env.call('status').value.session).toBeNull();
+      expect(env.call('start', { mode: 'text-only' }).code).toBe('CONTROLS_HIDDEN');
+    }
+  });
+
+  it('keeps an active session on blur and stops an explicitly started playback when the route is superseded', async () => {
+    const env = await suggestFixture({ routeVerified: true });
+    env.windows.active.emit('blur');
+    expect(env.call('status').value.session.sessionId).toBe(env.sessionId);
+    await env.select();
+    const { turnId } = env.ask().value;
+    await settle();
+    env.call('mute', { sessionId: env.sessionId, muted: false });
+    const play = Promise.withResolvers();
+    env.route.play.mockReturnValueOnce(play.promise);
+    expect(env.call('speak', { sessionId: env.sessionId, turnId }).ok).toBe(true);
+    await settle();
+    env.policy.routeVerified = false;
+    env.registration.refresh();
+    expect(env.route.play.mock.calls[0][1].signal.aborted).toBe(true);
+    expect(env.route.stopPlayback).toHaveBeenCalledOnce();
+    play.resolve(); await settle();
+    expect(env.call('status').value.session).toBeNull();
+  });
+
+  it('checks the exact verified model and reserves capacity again before the support check', async () => {
+    const unverified = await suggestFixture({ llmModel: 'an-unverified-model' });
+    await unverified.select();
+    unverified.ask(); await settle();
+    expect(unverified.providers.generate).not.toHaveBeenCalled();
+    expect(unverified.events().at(-1)).toMatchObject({ type: 'paused', reason: 'MODEL_UNVERIFIED' });
+    const limited = await suggestFixture({ grantLimits: { ...limits, llmRequests: 1 } });
+    await limited.select();
+    limited.ask(); await settle();
+    expect(limited.providers.generate).toHaveBeenCalledOnce();
+    expect(limited.drafts()).toEqual([]);
+    expect(limited.events().at(-1)).toMatchObject({ type: 'paused', reason: 'BUDGET_EXHAUSTED' });
+  });
+
+  it('honors Retry-After from the Groq adapter during verification, with no fallback or draft', async () => {
+    const env = await suggestFixture();
+    await env.select();
+    const fetchImpl = vi.fn().mockResolvedValueOnce(Response.json({ choices: [{ finish_reason: 'stop', message: { content: proposed } }] }))
+      .mockResolvedValueOnce(new Response('', { status: 429, headers: { 'Retry-After': '120' } }));
+    env.providers.generate.mockImplementation(request => groq.generate({ ...request, json: true, liveAssistant: true, config: { groqApiKey: 'fixture-only' } }, { fetchImpl }));
+    env.ask();
+    await vi.waitFor(() => expect(env.call('status').value.retryAt).toBeGreaterThan(Date.now() + 110000));
+    expect(env.drafts()).toEqual([]);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    env.call('stop', { sessionId: env.sessionId });
+    expect(env.call('start', { mode: 'text-only' }).code).toBe('RATE_LIMITED');
+  });
+
+  it('keeps context in the same selected session and clears it when sources change', async () => {
+    const env = await suggestFixture();
+    await env.select();
+    env.ask(); await settle();
+    env.ask(); await settle();
+    expect(JSON.parse(env.providers.generate.mock.calls[2][0].userPrompt).history).toEqual([{ question: 'Who approved 42 units?', answer }]);
+    await env.select([]); await env.select();
+    env.ask(); await settle();
+    expect(JSON.parse(env.providers.generate.mock.calls[4][0].userPrompt).history).toEqual([]);
+    expect(env.call('speak', { sessionId: env.sessionId, turnId: env.drafts().at(-1).turnId }).code).toBe('SPEECH_UNAVAILABLE');
   });
 });
 

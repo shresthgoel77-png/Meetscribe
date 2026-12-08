@@ -13,6 +13,7 @@ export function createLiveAssistantInput({
   onEvent = () => {}, now = () => Date.now(), makeId = () => globalThis.crypto.randomUUID(),
 } = {}) {
   let sessionId = null, generation = 0, opening = false, listening = false, disposed = false;
+  let stoppedBeforeStart = null;
   let stream, source, context, node, captureEpoch = 0, sequence = 0;
   let activeTurn = null, activeTurnKind = null, finishedTurn = null, invoking = null, queued = null;
   let playback = false, blockedUntil = 0, unblockTimer, setupTimer;
@@ -83,6 +84,7 @@ export function createLiveAssistantInput({
   }
 
   const unsubscribe = bridge?.onEvent(event => {
+    if (event.type === 'stopped' && opening && !sessionId) stoppedBeforeStart = event.sessionId;
     if (event.sessionId !== sessionId) return;
     if (event.type === 'paused' || event.type === 'stopped') closeCapture();
     if (event.type === 'stopped') sessionId = null;
@@ -170,11 +172,13 @@ export function createLiveAssistantInput({
       if (disposed || sessionId || opening) throw fail('BUSY');
       if (!bridge || !mediaDevices?.getDisplayMedia || !AudioContextClass || !WorkletNodeClass) throw fail('UNAVAILABLE');
       opening = true;
+      stoppedBeforeStart = null;
       const token = ++generation;
       try {
         const reply = await bridge.start('routed', language, true);
         if (!reply?.ok) throw fail(reply?.code || 'UNAVAILABLE');
         const id = reply.value.sessionId;
+        if (stoppedBeforeStart === id) throw fail('CANCELLED');
         if (token !== generation) { await bridge.stop(id); throw fail('CANCELLED'); }
         sessionId = id;
         playback = false;

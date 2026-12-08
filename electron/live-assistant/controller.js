@@ -1,8 +1,9 @@
 const { randomUUID, createHash } = require('node:crypto');
 const { createBudget } = require('./budget');
 const { MAX_AGE_MS, ECHO_TAIL_MS, MIN_BILLED_MS } = require('./utterance');
+const { MODEL, LIMITS: SUGGEST_LIMITS, localSuggestion, languageOf, notice, remember } = require('./suggest');
 
-const LIMITS = Object.freeze({ sessionMs: 20 * 60000, turnMs: 35000, textBytes: 2000, promptBytes: 6000, completionTokens: 256, speechCharacters: 200 });
+const LIMITS = Object.freeze({ sessionMs: 20 * 60000, turnMs: 35000, textBytes: 2000, promptBytes: SUGGEST_LIMITS.promptBytes, completionTokens: 256, speechCharacters: 200 });
 const err = code => Object.assign(new Error(code), { code });
 const textFits = (value, max) => typeof value === 'string' && value.trim() && Buffer.byteLength(value) <= max;
 const NETWORK_SAMPLE = 'This is a MeetScribe speech test.';
@@ -12,7 +13,7 @@ const MINIMUM_STT_COST = Object.freeze({ sttRequests: 1, sttAudioMs: 1, sttBille
 function createLiveAssistantController({
   getEnabled, isAvailable, ownerAlive, send, getMeetingKey = () => null,
   getVerifiedRoute = () => null, getAccountGrant = () => null, providers = {}, now = () => Date.now(),
-  getGroqKeyConfigured = () => false, corpus,
+  getGroqKeyConfigured = () => false, controlsVisible = () => true, corpus,
 }) {
   const budget = createBudget({ getAccountGrant, now });
   let session = null;
@@ -21,6 +22,12 @@ function createLiveAssistantController({
   let networkTest = null;
 
   const availability = () => !isAvailable() ? 'UNAVAILABLE' : !getEnabled() ? 'DISABLED' : null;
+  function modelBlock(model) {
+    if (!getGroqKeyConfigured()) return 'GROQ_KEY_REQUIRED';
+    const grant = getAccountGrant();
+    if (!Number.isSafeInteger(grant?.expiresAt) || grant.expiresAt <= now()) return 'CAPACITY_UNVERIFIED';
+    return model !== MODEL || grant.llmModel !== model ? 'MODEL_UNVERIFIED' : null;
+  }
   function emit(current, type, fields = {}) {
     if (ownerAlive(current.owner)) send(current.owner, { type, sessionId: current.id, ...fields });
   }
@@ -48,6 +55,7 @@ function createLiveAssistantController({
     current.sourceRevision++;
     current.listenSince = now();
     current.speech = null;
+    current.history = [];
     const turnId = current.turn?.id;
     cancelTurn(current);
     emit(current, 'sources-changed', sourceState(current));
@@ -75,7 +83,8 @@ function createLiveAssistantController({
     else {
       const closed = availability();
       if (closed) end(session, closed);
-      else if (session.route?.signal.aborted) end(session, 'ROUTE_LOST');
+      else if (!controlsVisible(session.owner)) end(session, 'CONTROLS_HIDDEN');
+      else if (session.route && (session.route.signal.aborted || getVerifiedRoute(session.owner)?.signal !== session.route.signal)) end(session, 'ROUTE_LOST');
       else if (now() >= session.expiresAt) end(session, 'SESSION_EXPIRED');
       else if (corpus && session.sources.length) changeSources(session, corpus.currentRefs(session.sources));
     }
@@ -98,7 +107,7 @@ function createLiveAssistantController({
   function view(current) {
     return { sessionId: current.id, mode: current.mode, state: current.state, muted: current.muted,
       expiresAt: current.expiresAt, language: current.language, captureBlockedUntil: current.captureBlockedUntil,
-      activeTurnId: current.turn?.id ?? null, speakableTurnId: current.speech?.answerTurnId ?? null, ...sourceState(current) };
+      activeTurnId: current.turn?.id ?? null, speakableTurnId: speakableTurnId(current), ...sourceState(current) };
   }
   function ready(current) {
     if (current.state !== 'active') throw err('PAUSED');
@@ -136,8 +145,8 @@ function createLiveAssistantController({
         throw err('CANCELLED');
       }
       if (session === current && current.turn === turn &&
-          ['MODEL_UNAVAILABLE', 'GROQ_KEY_REQUIRED', 'GROQ_ACCESS_DENIED'].includes(error?.code)) {
-        pause(current, error.code);
+          (['MODEL_UNAVAILABLE', 'GROQ_KEY_REQUIRED', 'GROQ_ACCESS_DENIED'].includes(error?.code) || [401, 403, 404].includes(error?.status))) {
+        pause(current, error.code || (error.status === 404 ? 'MODEL_UNAVAILABLE' : 'GROQ_ACCESS_DENIED'));
         throw err('CANCELLED');
       }
       throw error;
@@ -164,21 +173,52 @@ function createLiveAssistantController({
         await run(turn);
         currentTurn(current, turn);
       } catch (error) {
-        reason = ['NO_SPEECH', 'NO_EVIDENCE', 'TIMEOUT'].includes(error?.code) ? error.code : 'PROVIDER_FAILED';
+        reason = ['NO_SPEECH', 'NO_EVIDENCE', 'TIMEOUT', 'INVALID_DRAFT', 'DOCUMENT_CHANGED'].includes(error?.code) ? error.code : 'PROVIDER_FAILED';
       } finally {
         if (session === current && current.turn === turn) {
           current.turn = null;
           clearTimeout(turn.timer);
           if (kind === 'speech') suppressPlayback(current, false);
-          emit(current, 'turn-ended', { turnId: turn.id, reason, speakable: current.speech?.answerTurnId === turn.id });
+          emit(current, 'turn-ended', { turnId: turn.id, reason, speakable: speakableTurnId(current) === turn.id });
         }
       }
     }
     void execute();
     return { turnId: turn.id, expiresAt: turn.expiresAt };
   }
-  const canSpeak = current => Boolean(current.route && !current.muted && providers.synthesize &&
+  const routeCanSpeak = current => Boolean(current.route && providers.synthesize &&
     typeof current.route.play === 'function' && typeof current.route.stopPlayback === 'function');
+  const speakableTurnId = current => routeCanSpeak(current) && !current.muted ? current.speech?.answerTurnId ?? null : null;
+
+  function verifyCitations(current, claims) {
+    for (const { citation } of claims) {
+      const { documentId, versionId, passageId, title, page, section, start, quote } = citation;
+      if (!current.sources.some(ref => ref.documentId === documentId && ref.versionId === versionId)) throw err('DOCUMENT_CHANGED');
+      const source = corpus.resolve({ documentId, versionId }, passageId);
+      if (source.title !== title || source.locator.page !== page || source.locator.section !== section ||
+          start < source.locator.start || !source.excerpt.startsWith(quote, start - source.locator.start)) throw err('DOCUMENT_CHANGED');
+    }
+  }
+
+  function askModel(current, turn, plan, model) {
+    const { systemPrompt, userPrompt, accept } = plan;
+    if (typeof systemPrompt !== 'string' || typeof accept !== 'function' || !textFits(userPrompt, LIMITS.promptBytes) ||
+        Buffer.byteLength(systemPrompt) + Buffer.byteLength(userPrompt) > LIMITS.promptBytes) throw err('INVALID_PLAN');
+    if (model) {
+      const blocked = modelBlock(model);
+      if (blocked) { pause(current, blocked); throw err('CANCELLED'); }
+    }
+    const request = { systemPrompt, userPrompt, maxTokens: model ? SUGGEST_LIMITS.completionTokens : LIMITS.completionTokens,
+      maxResponseBytes: SUGGEST_LIMITS.responseBytes, ...(model ? { model } : {}) };
+    const cost = { llmRequests: 1, llmTokens: Buffer.byteLength(JSON.stringify(request)) + 256 + request.maxTokens };
+    return dispatch(current, turn, cost, signal => providers.generate({ ...request, signal }));
+  }
+
+  function publishDraft(current, turn, result) {
+    currentTurn(current, turn);
+    verifyCitations(current, result.claims);
+    emit(current, 'draft', { turnId: turn.id, sourceRevision: turn.sourceRevision, ...result });
+  }
 
   function acceptUtterance(current, input) {
     const time = now();
@@ -201,11 +241,16 @@ function createLiveAssistantController({
     status(owner) {
       refresh();
       const groqKeyConfigured = isAvailable() && getGroqKeyConfigured();
+      const closed = availability();
+      const routedAvailable = !closed && getVerifiedRoute(owner)?.signal?.aborted === false;
       return { available: isAvailable(), enabled: getEnabled(), retryAt: budget.retryAt(), sttUsage: budget.sttUsage(),
         groqKeyConfigured,
-        networkTestBlock: availability() || (!groqKeyConfigured ? 'GROQ_KEY_REQUIRED' : null) ||
+        suggestionBlock: closed || modelBlock(MODEL) || budget.check({ llmRequests: 1, llmTokens: 1 }),
+        listenBlock: closed || (!routedAvailable ? 'ROUTE_UNVERIFIED' : null) ||
+          (!providers.transcribe ? 'PROVIDER_UNAVAILABLE' : null) || budget.check(MINIMUM_STT_COST),
+        networkTestBlock: closed || (!groqKeyConfigured ? 'GROQ_KEY_REQUIRED' : null) ||
           (!providers.synthesize ? 'PROVIDER_UNAVAILABLE' : null) || budget.check(NETWORK_COST),
-        routedAvailable: isAvailable() && getEnabled() && Boolean(getVerifiedRoute(owner)?.signal?.aborted === false),
+        routedAvailable,
         session: session && sameOwner(session.owner, owner) ? view(session) : null };
     },
     start(owner, mode, language, acknowledgeAllSystem) {
@@ -213,6 +258,7 @@ function createLiveAssistantController({
       const closed = availability();
       if (closed) throw err(closed);
       if (!ownerAlive(owner)) throw err('FORBIDDEN');
+      if (!controlsVisible(owner)) throw err('CONTROLS_HIDDEN');
       if (session || transport) throw err('BUSY');
       if (budget.retryAt()) throw err('RATE_LIMITED');
       const route = mode === 'routed' ? getVerifiedRoute(owner) : null;
@@ -226,7 +272,7 @@ function createLiveAssistantController({
       const current = { id: randomUUID(), owner, mode, language, route, meetingKey: getMeetingKey(), listenSince: now(),
         captureSuppressed: false, captureBlockedUntil: 0, utterances: new Set(), recentClips: new Map(),
         state: 'active', muted: true, speechEpoch: 0, turn: null, speech: null, expiresAt: now() + LIMITS.sessionMs,
-        sources: [], sourceRevision: 0 };
+        sources: [], sourceRevision: 0, history: [] };
       session = current;
       current.onRouteLost = () => { if (session === current) end(current, 'ROUTE_LOST'); };
       route?.signal.addEventListener('abort', current.onRouteLost, { once: true });
@@ -274,7 +320,7 @@ function createLiveAssistantController({
         current.speech = null;
         if (current.turn?.kind === 'speech') cancelTurn(current);
       }
-      emit(current, 'mute-changed', { muted });
+      emit(current, 'mute-changed', { muted, speakableTurnId: speakableTurnId(current) });
     },
     submit(owner, id, readInput) {
       const current = owned(owner, id);
@@ -295,38 +341,49 @@ function createLiveAssistantController({
         if (typeof question === 'string' && !question.trim()) throw err('NO_SPEECH');
         if (!textFits(question, LIMITS.textBytes)) throw err('INVALID_TRANSCRIPT');
         if (!answerAvailable) return; // Stage 06 can transcribe before the answer provider is wired.
+        const local = corpus && localSuggestion(question, current.language, Boolean(input.text));
+        if (local) { publishDraft(current, turn, local); return; }
         const passages = corpus?.retrieve(current.sources, question);
-        if (passages?.length === 0) throw err('NO_EVIDENCE');
-        // The main-owned preparation step supplies the entire prompt and output validator.
+        if (passages?.length === 0) {
+          publishDraft(current, turn, notice(languageOf(question, current.language), 'no-evidence'));
+          throw err('NO_EVIDENCE');
+        }
         const evidence = passages && { sourceRevision: turn.sourceRevision, passages };
-        const plan = providers.prepareAnswer(question, turn.abort.signal, evidence);
+        const plan = providers.prepareAnswer(question, turn.abort.signal, evidence, { sessionLanguage: current.language,
+          history: current.history, somePassage: predicate => corpus?.somePassage(current.sources, predicate) });
         if (!plan) return;
-        const { systemPrompt, userPrompt, accept } = plan;
-        if (typeof systemPrompt !== 'string' || typeof accept !== 'function' || !textFits(userPrompt, LIMITS.promptBytes)) throw err('INVALID_PLAN');
-        const promptBytes = Buffer.byteLength(systemPrompt) + Buffer.byteLength(userPrompt);
-        if (promptBytes > LIMITS.promptBytes) throw err('INVALID_PLAN');
-        const request = { systemPrompt, userPrompt, maxTokens: LIMITS.completionTokens, maxResponseBytes: 16000 };
-        const cost = { llmRequests: 1, llmTokens: promptBytes + 256 + request.maxTokens };
-        const generated = await dispatch(current, turn, cost, signal => providers.generate({ ...request, signal }));
+        if (plan.result) { publishDraft(current, turn, plan.result); return; }
+        const generated = await askModel(current, turn, plan, plan.model);
         currentTurn(current, turn);
-        const accepted = accept(generated);
-        if (speechEpoch === current.speechEpoch && canSpeak(current) &&
+        let accepted = plan.accept(generated);
+        if (accepted?.verify) {
+          const audited = await askModel(current, turn, accepted.verify, plan.model);
+          currentTurn(current, turn);
+          accepted = accepted.verify.accept(audited);
+        }
+        if (accepted?.result) {
+          publishDraft(current, turn, accepted.result);
+          if (accepted.result.claims.length) current.history = remember(current.history, question, accepted.result.claims);
+        }
+        if (speechEpoch === current.speechEpoch && routeCanSpeak(current) &&
             typeof accepted?.speechText === 'string' && accepted.speechText.trim() && accepted.speechText.length <= LIMITS.speechCharacters) {
-          current.speech = { answerTurnId: turn.id, sourceRevision: turn.sourceRevision, text: accepted.speechText };
+          current.speech = { answerTurnId: turn.id, sourceRevision: turn.sourceRevision, text: accepted.speechText, claims: accepted.result?.claims ?? [] };
         }
       });
     },
     speak(owner, id, answerTurnId) {
       const current = owned(owner, id);
       ready(current);
-      if (!canSpeak(current)) throw err('SPEECH_UNAVAILABLE');
+      if (!routeCanSpeak(current) || current.muted) throw err('SPEECH_UNAVAILABLE');
       if (current.speech?.answerTurnId !== answerTurnId || current.speech.sourceRevision !== current.sourceRevision) throw err('STALE_TURN');
-      const { text } = current.speech;
+      const { text, claims } = current.speech;
+      verifyCitations(current, claims);
       current.speech = null;
       return launch(current, 'speech', async turn => {
         const wav = await dispatch(current, turn, { ttsRequests: 1, ttsCharacters: text.length },
           signal => providers.synthesize({ text, signal }));
         currentTurn(current, turn);
+        verifyCitations(current, claims);
         turn.stopPlayback = () => current.route.stopPlayback();
         transport = turn;
         try { await current.route.play(wav, { signal: turn.abort.signal }); }
@@ -376,6 +433,9 @@ function createLiveAssistantController({
     invalidate(owner) {
       if (networkTest && sameOwner(networkTest.owner, owner)) cancelNetworkTest();
       if (session && sameOwner(session.owner, owner)) end(session, 'OWNER_LOST');
+    },
+    controlsHidden(owner) {
+      if (session && sameOwner(session.owner, owner)) end(session, 'CONTROLS_HIDDEN');
     },
     meetingEnded(key) { if (session && key && session.meetingKey === key) end(session, 'CALL_ENDED'); },
     dispose() { cancelNetworkTest(); if (session) end(session, 'QUIT'); },

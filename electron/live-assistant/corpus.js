@@ -169,6 +169,18 @@ function createLiveAssistantCorpus({ directory, extract = extractFile, limits = 
     return doc;
   }
 
+  function selectedEntries(refs) {
+    const seen = new Set();
+    const entries = [];
+    for (const ref of refs) {
+      const document = find(loaded, ref);
+      if (seen.has(document.hash)) continue;
+      seen.add(document.hash);
+      entries.push({ document, content: loaded.contents.get(document.hash) });
+    }
+    return entries;
+  }
+
   function timed(context = {}) {
     const deadline = AbortSignal.timeout(limits.batchMs);
     const signal = context.signal ? AbortSignal.any([context.signal, deadline]) : deadline;
@@ -245,15 +257,10 @@ function createLiveAssistantCorpus({ directory, extract = extractFile, limits = 
     retrieve(refs, question) {
       if (typeof question !== 'string' || !question.trim() || question.length > limits.queryBytes ||
           Buffer.byteLength(question) > limits.queryBytes) throw corpusError('INVALID_REQUEST');
-      const seen = new Set();
-      const entries = [];
-      for (const ref of refs) {
-        const document = find(loaded, ref);
-        if (seen.has(document.hash)) continue;
-        seen.add(document.hash);
-        entries.push({ document, content: loaded.contents.get(document.hash) });
-      }
-      return retrievePassages(question, entries, limits);
+      return retrievePassages(question, selectedEntries(refs), limits);
+    },
+    somePassage(refs, predicate) {
+      return selectedEntries(refs).some(({ content }) => content.passages.some(passage => predicate(passage.excerpt)));
     },
     resolve(ref, id) {
       const doc = find(loaded, ref);

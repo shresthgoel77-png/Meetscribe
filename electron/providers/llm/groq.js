@@ -14,12 +14,13 @@ function friendlyError(err) {
       `(${err.message})`
     );
     wrapped.status = err.status;
+    if (err.retryAfterMs !== undefined) wrapped.retryAfterMs = err.retryAfterMs;
     return wrapped;
   }
   return err;
 }
 
-async function generate({ systemPrompt, userPrompt, model, config, json, signal, maxTokens, maxResponseBytes }, deps = {}) {
+async function generate({ systemPrompt, userPrompt, model, config, json, signal, maxTokens, maxResponseBytes, liveAssistant = false }, deps = {}) {
   const apiKey = config.groqApiKey;
   if (!apiKey || !apiKey.trim()) throw new Error('Groq API key is required');
 
@@ -37,6 +38,16 @@ async function generate({ systemPrompt, userPrompt, model, config, json, signal,
     if (!Number.isInteger(maxTokens) || maxTokens < 1 || maxTokens > 8192) throw new Error('Invalid output limit');
     body.max_completion_tokens = maxTokens;
   }
+  if (liveAssistant) {
+    if (model !== 'openai/gpt-oss-20b' || !json || !signal || !Number.isInteger(maxTokens) || maxTokens > 768 ||
+        !Number.isInteger(maxResponseBytes) || maxResponseBytes < 1 || maxResponseBytes > 16000 ||
+        typeof systemPrompt !== 'string' || typeof userPrompt !== 'string' || Buffer.byteLength(systemPrompt) + Buffer.byteLength(userPrompt) > 6000) {
+      throw new Error('Invalid Live Assistant request');
+    }
+    body.tool_choice = 'none';
+    body.include_reasoning = false;
+    body.reasoning_effort = 'low';
+  }
 
   try {
     const data = await fetchJson(
@@ -45,7 +56,11 @@ async function generate({ systemPrompt, userPrompt, model, config, json, signal,
         ...(signal || maxResponseBytes !== undefined ? { redirect: 'error' } : {}) },
       { label: 'Groq', fetchImpl: deps.fetchImpl || globalThis.fetch, maxResponseBytes }
     );
-    const text = data?.choices?.[0]?.message?.content;
+    const choice = data?.choices?.[0];
+    const text = choice?.message?.content;
+    if (liveAssistant && (choice?.finish_reason !== 'stop' || typeof text !== 'string' || choice.message.tool_calls?.length || choice.message.function_call)) {
+      throw Object.assign(new Error('Groq draft did not complete as text'), { code: 'INVALID_DRAFT' });
+    }
     if (!text) throw new Error('No response from Groq API');
     return String(text).trim();
   } catch (err) {

@@ -99,6 +99,13 @@ async function fetchJson(url, init = {}, { label = 'API', fetchImpl = globalThis
   if (maxResponseBytes !== undefined && (!Number.isInteger(maxResponseBytes) || maxResponseBytes < 1)) throw new Error('Invalid response limit');
   if (init.signal?.aborted) throw new DOMException('Request aborted', 'AbortError');
   const res = await fetchImpl(url, init);
+  const retryAfter = Number(res.headers?.get?.('retry-after'));
+  const rateLimit = Number.isFinite(retryAfter) && retryAfter > 0 ? Math.ceil(retryAfter * 1000) : undefined;
+  // Bounded callers must see the cooldown even when the error body is empty, oversized or not JSON.
+  if (maxResponseBytes !== undefined && res.status === 429) {
+    try { res.body?.cancel().catch(() => {}); } catch { /* locked */ }
+    throw Object.assign(new Error(`${label} rate limit reached`), { status: 429, retryAfterMs: rateLimit });
+  }
   let text;
   if (maxResponseBytes === undefined) text = await res.text(); // existing callers retain their behavior
   else {
@@ -132,8 +139,7 @@ async function fetchJson(url, init = {}, { label = 'API', fetchImpl = globalThis
     const detail = data?.error?.message || data?.message || text.slice(0, 300) || res.statusText;
     const err = new Error(`${label} error (${res.status}): ${detail}`);
     err.status = res.status;
-    const retryAfter = Number(res.headers?.get?.('retry-after'));
-    if (Number.isFinite(retryAfter) && retryAfter > 0) err.retryAfterMs = retryAfter * 1000;
+    if (rateLimit !== undefined) err.retryAfterMs = rateLimit;
     throw err;
   }
   return data;
